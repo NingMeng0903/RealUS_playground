@@ -14,10 +14,20 @@ from .dynamic_factor_graph import (
 )
 
 
-RESIDUAL_MODES = ('xyz_raw', 'xyz_ipe', 'harmonic_raw', 'harmonic_ipe')
+RESIDUAL_MODES = (
+    'xyz_raw', 'xyz_ipe', 'harmonic_raw', 'harmonic_ipe',
+    'material_raw', 'material_ipe',
+)
 _XYZ_SCALE = np.full(3, .05)
 _HARMONIC_SCALE = np.array([1., 10., 2.])
+# The continuous chart stores world longitudinal position in mm.  Twenty mm
+# is one feature unit, matching the h-frequency normalization used by the
+# existing Belief-IPE.  Depth is the chart's normalized skin-to-bone fraction.
+_MATERIAL_SCALE = np.array([1., .05, 2.])
 _FOURIER_FREQUENCIES = FREQUENCIES * np.array([1., 20., 1.])
+# FREQUENCIES acts on (theta, h_mm, d).  Convert it for the scaled material
+# feature vector before evaluating the Gaussian characteristic function.
+_MATERIAL_FOURIER_FREQUENCIES = FREQUENCIES / _MATERIAL_SCALE
 _SET_WEIGHTS = _MASK_MEMBERS / np.maximum(1, _MASK_MEMBERS.sum(axis=1, keepdims=True))
 _IS_LUMEN = _MASK_MEMBERS.any(axis=1)
 _L2 = .05
@@ -33,23 +43,127 @@ class CutoffFrame:
     harmonic_covariance: np.ndarray
     geometry_valid: np.ndarray
     harmonic_valid: np.ndarray
+    # Optional continuous-chart pair features.  Defaults preserve the old
+    # seven-argument constructor used by the archived reader tests.
+    material_delta: np.ndarray | None = None
+    material_covariance: np.ndarray | None = None
+    material_valid: np.ndarray | None = None
+    xyz_pair_valid: np.ndarray | None = None
 
     def features(self, mode):
         if mode not in RESIDUAL_MODES:
             raise ValueError(f'unknown reassociation feature mode: {mode}')
-        harmonic = self.harmonic_valid if mode.startswith('harmonic') else np.zeros_like(self.harmonic_valid)
-        mean = np.where(harmonic[..., None], self.harmonic_delta, self.xyz_delta)
-        covariance = np.where(harmonic[..., None, None], self.harmonic_covariance, self.xyz_covariance)
+        material_delta = (self.material_delta if self.material_delta is not None
+                          else np.zeros_like(self.xyz_delta))
+        material_covariance = (self.material_covariance if self.material_covariance is not None
+                               else np.zeros_like(self.xyz_covariance))
+        material_valid = (self.material_valid if self.material_valid is not None
+                          else np.zeros_like(self.harmonic_valid))
+        if mode.startswith('material'):
+            # New hybrid modes choose the sealed map first, then the
+            # continuous chart, independently for each echo/role pair.
+            harmonic = self.harmonic_valid
+            material = material_valid & ~harmonic
+            mean = np.where(harmonic[..., None], self.harmonic_delta,
+                            np.where(material[..., None], material_delta, self.xyz_delta))
+            covariance = np.where(harmonic[..., None, None], self.harmonic_covariance,
+                                  np.where(material[..., None, None], material_covariance,
+                                           self.xyz_covariance))
+            source_code = np.where(harmonic, 1., np.where(material, .5, 0.))
+        else:
+            harmonic = self.harmonic_valid if mode.startswith('harmonic') else np.zeros_like(self.harmonic_valid)
+            mean = np.where(harmonic[..., None], self.harmonic_delta, self.xyz_delta)
+            covariance = np.where(harmonic[..., None, None], self.harmonic_covariance, self.xyz_covariance)
+            source_code = harmonic.astype(float)
         active = self.geometry_valid[..., None]
         mean = np.where(active, mean, 0.)
         covariance = np.where(active[..., None], covariance, 0.)
         std = np.sqrt(np.maximum(0., np.diagonal(covariance, axis1=-2, axis2=-1)))
         # Raw relative geometry and its uncertainty remain available in each arm.
-        raw = np.concatenate((mean, np.minimum(mean**2, 25.), np.log1p(std), harmonic[..., None]), axis=-1)
+        raw = np.concatenate((mean, np.minimum(mean**2, 25.), np.log1p(std), source_code[..., None]), axis=-1)
         if mode.endswith('_ipe'):
-            integrated = gaussian_fourier(mean, covariance, _FOURIER_FREQUENCIES)
+            if mode.startswith('material'):
+                # Harmonic, continuous-material, and XYZ pairs can coexist in
+                # a frame.  Their coordinates are scaled differently, so use
+                # the matching frequency basis per pair instead of mixing
+                # charts before the Fourier expectation.
+                harmonic_i = gaussian_fourier(mean, covariance, _FOURIER_FREQUENCIES)
+                material_i = gaussian_fourier(mean, covariance, _MATERIAL_FOURIER_FREQUENCIES)
+                integrated = np.where(harmonic[..., None, None], harmonic_i, material_i)
+                xyz = (~harmonic & ~material_valid)[..., None, None]
+                # XYZ fallback retains the historical IPE basis exactly.
+                integrated = np.where(xyz, harmonic_i, integrated)
+            else:
+                integrated = gaussian_fourier(mean, covariance, _FOURIER_FREQUENCIES)
             raw = np.concatenate((raw, integrated.reshape(*mean.shape[:-1], 2 * len(FREQUENCIES))), axis=-1)
         return np.where(active, raw, 0.)
+
+
+def _continuous_material_encode(points_mm, chart):
+    """Strict inverse for the continuous skin-to-bone material chart.
+
+    ``RightLegMaterialChart.world_to_xi`` uses the same neutral beta-zero
+    world frame as the sealed atlas, but it is a continuous guarded annular
+    chart rather than the sealed harmonic tetra map.  Invalid height, corridor,
+    depth, or singular inverse-Jacobian rows remain unsupported.
+    """
+
+    points = np.asarray(points_mm, dtype=float).reshape(-1, 3)
+    labels = np.full_like(points, np.nan)
+    jacobians = np.full((len(points), 3, 3), np.nan, dtype=float)
+    valid = np.zeros(len(points), dtype=bool)
+    finite = np.isfinite(points).all(axis=1)
+    lo, hi = chart.h_bounds_mm
+    candidates = np.flatnonzero(finite & (points[:, 1] >= lo) & (points[:, 1] <= hi))
+    if not len(candidates):
+        return labels, jacobians, valid
+    try:
+        xi = chart.world_to_xi(points[candidates])
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+        # Keep the rows that can be evaluated independently.  The chart's
+        # vectorized domain guard may reject a mixed batch containing an
+        # out-of-range row.
+        for row in candidates.tolist():
+            try:
+                one = chart.world_to_xi(points[row:row + 1])[0]
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                continue
+            labels[row] = one
+            candidates = np.asarray([*candidates], dtype=np.intp)
+        # The per-row fallback above already populated labels.  Recompute the
+        # validity and Jacobians below from all finite label rows.
+        candidates = np.flatnonzero(np.isfinite(labels).all(axis=1))
+        xi = labels[candidates]
+    labels[candidates] = xi
+    theta, h, depth = xi.T
+    inside = ((chart.d_min <= depth) & (depth <= chart.d_max)
+              & chart.corridor_supported(theta, h))
+    if not inside.any():
+        labels[:] = np.where(valid[:, None], labels, np.nan)
+        return labels, jacobians, valid
+    selected = candidates[inside]
+    xi_selected = xi[inside]
+    try:
+        world_jacobian = chart.dworld_dxi(xi_selected).reshape(-1, 3, 3)
+        determinant = np.linalg.det(world_jacobian)
+        good = np.isfinite(world_jacobian).all(axis=(1, 2)) & (np.abs(determinant) > 1.e-8)
+        jacobians[selected[good]] = np.linalg.inv(world_jacobian[good])
+        valid[selected[good]] = True
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+        # Individual rows are rare and the strict per-row path below avoids
+        # ever treating an ill-conditioned chart as a usable fallback.
+        for row, address in zip(selected.tolist(), xi_selected, strict=True):
+            try:
+                world_jacobian = np.asarray(chart.dworld_dxi(address[None])[0], dtype=float)
+                determinant = float(np.linalg.det(world_jacobian))
+                if np.isfinite(world_jacobian).all() and abs(determinant) > 1.e-8:
+                    jacobians[row] = np.linalg.inv(world_jacobian)
+                    valid[row] = True
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                continue
+    labels[~valid] = np.nan
+    jacobians[~valid] = np.nan
+    return labels, jacobians, valid
 
 
 def _neutral_echoes(reader, frame):
@@ -92,12 +206,16 @@ def _relative_geometry(reader, frame, estimate, branches, pullback):
     xyz = np.zeros((*shape, 3))
     xyz_cov = np.zeros((*shape, 3, 3))
     harmonic, harmonic_cov = np.zeros_like(xyz), np.zeros_like(xyz_cov)
+    material, material_cov = np.zeros_like(xyz), np.zeros_like(xyz_cov)
     usable = np.zeros(shape, dtype=bool)
     harmonic_usable = np.zeros_like(usable)
+    material_usable = np.zeros_like(usable)
+    xyz_usable = np.zeros_like(usable)
     design = reader._design(frame.h)
     roles = design.roles
     if not n_echoes or not len(roles):
-        return CutoffFrame(estimate, xyz, xyz_cov, harmonic, harmonic_cov, usable, harmonic_usable)
+        return CutoffFrame(estimate, xyz, xyz_cov, harmonic, harmonic_cov, usable, harmonic_usable,
+                           material, material_cov, material_usable, xyz_usable)
 
     echo, echo_cov, echo_valid = _neutral_echoes(reader, frame)
     center, center_cov = _neutral_roles(reader, design, branches)
@@ -108,16 +226,39 @@ def _relative_geometry(reader, frame, estimate, branches, pullback):
     # First-order pushforward through actual containing harmonic tetrahedra.
     # The beta=0 shape extension has separate scope from the full material GP.
     labels, jacobian, supported = pullback.encode(np.concatenate((echo, center)))
-    valid = echo_valid[:, None] & supported[:n_echoes, None] & supported[n_echoes:]
-    harmonic_usable[:, roles] = valid
+    harmonic_valid = echo_valid[:, None] & supported[:n_echoes, None] & supported[n_echoes:]
+    harmonic_usable[:, roles] = harmonic_valid
     left, right = jacobian[:n_echoes], jacobian[n_echoes:]
     delta = labels[:n_echoes, None] - labels[n_echoes:]
     delta[..., 0] = wrap_angle(delta[..., 0])
     covariance = (left @ echo_cov @ left.swapaxes(-1, -2))[:, None] + right @ center_cov @ right.swapaxes(-1, -2)
-    harmonic[:, roles] = np.where(valid[..., None], delta * _HARMONIC_SCALE, 0.)
-    harmonic_cov[:, roles] = np.where(valid[..., None, None],
+    harmonic[:, roles] = np.where(harmonic_valid[..., None], delta * _HARMONIC_SCALE, 0.)
+    harmonic_cov[:, roles] = np.where(harmonic_valid[..., None, None],
                                      covariance * np.outer(_HARMONIC_SCALE, _HARMONIC_SCALE), 0.)
-    return CutoffFrame(estimate, xyz, xyz_cov, harmonic, harmonic_cov, usable, harmonic_usable)
+
+    # Continuous material fallback.  Each endpoint is inverted independently,
+    # then a pair is admitted only when both endpoints have a valid chart
+    # inverse.  The pair never combines harmonic and continuous coordinates.
+    material_labels, material_jacobian, material_supported = _continuous_material_encode(
+        np.concatenate((echo, center)), reader.prior.chart)
+    material_valid = (echo_valid[:, None] & material_supported[:n_echoes, None]
+                      & material_supported[n_echoes:] & ~harmonic_valid)
+    material_left, material_right = material_jacobian[:n_echoes], material_jacobian[n_echoes:]
+    material_delta_unscaled = material_labels[:n_echoes, None] - material_labels[n_echoes:]
+    material_delta_unscaled[..., 0] = wrap_angle(material_delta_unscaled[..., 0])
+    material_covariance = ((material_left @ echo_cov @ material_left.swapaxes(-1, -2))[:, None]
+                           + material_right @ center_cov @ material_right.swapaxes(-1, -2))
+    material[:, roles] = np.where(material_valid[..., None],
+                                  material_delta_unscaled * _MATERIAL_SCALE, 0.)
+    material_cov[:, roles] = np.where(material_valid[..., None, None],
+                                      material_covariance * np.outer(_MATERIAL_SCALE, _MATERIAL_SCALE), 0.)
+    material_usable[:, roles] = material_valid
+
+    # XYZ remains the final pair-wise fallback and preserves the old feature
+    # behavior.  Exposing its mask makes chart coverage auditable.
+    xyz_usable[:, roles] = usable[:, roles] & ~harmonic_valid & ~material_valid
+    return CutoffFrame(estimate, xyz, xyz_cov, harmonic, harmonic_cov, usable, harmonic_usable,
+                       material, material_cov, material_usable, xyz_usable)
 
 
 def reassociate_at_cutoff(reader, prefix_inputs, prefix_history, recheck_inputs, pullback):

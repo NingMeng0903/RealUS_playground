@@ -42,6 +42,13 @@ def test_recheck_preserves_shared_prefix_and_skips_open3d_assets(kinematics, mon
     assert len(set(static.provenance['recheck_h_mm'][3:])) == 1
     assert active.provenance['recheck_view_indices'][3] != active.provenance['recheck_view_indices'][4]
     assert active.provenance['recheck_force_N'][4:] == [4.5, 4.5, 2.4, 2.4]
+    matched, _ = _paired_episodes(sim, tape, repair=True)
+    direct, static, active = (e.provenance for e in matched.values())
+    assert static['recheck_force_N'] == active['recheck_force_N']
+    assert static['recheck_dwell_s'] == active['recheck_dwell_s']
+    assert static['recheck_pulse_ordinal'] == active['recheck_pulse_ordinal']
+    assert active['recheck_dwell_s'][4:] == [0., .18, .36, .54]
+    assert direct['recheck_dwell_s'][4:] == [0.] * 4
     with pytest.raises(ValueError, match='training source'):
         sim.episode(LOAO_OPEN3D.test_source_ids[0], tape.seed, station_id=tape.station_id,
                     benchmark='retroactive', recheck='active_recheck')

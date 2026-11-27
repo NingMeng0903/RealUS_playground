@@ -94,7 +94,7 @@ class _Association:
 
 
 def _score_associations(echoes, roles, image, covariance, visible, merge_distance, force, dwell,
-                        caliber_mean, caliber_std, topk=8, *, allow_merge=True):
+                        caliber_mean, caliber_std, topk=8, *, allow_merge=True, null_log_boost=None):
     """Bounded assignment beam then joint re-ranking (including pose cross terms)."""
     r = len(roles)
     if not len(echoes):
@@ -160,6 +160,9 @@ def _score_associations(echoes, roles, image, covariance, visible, merge_distanc
     cue = _physical_scores(echoes, groups, excess, dwell, caliber_mean, caliber_std)
     acoustic = cue + np.r_[assignment_prior[0], merge_logp[1:]]
     base = cue + assignment_prior
+    if null_log_boost is not None:
+        acoustic[:, 0] += null_log_boost
+        base[:, 0] += null_log_boost
     residual = echoes[:, None, :2] - transform[None, 1:] @ image.reshape(-1)
     full = transform.reshape(2 * g, 2 * r)
     joint = full @ covariance @ full.T
@@ -449,6 +452,8 @@ class DynamicFactorGraphReader:
         popliteal = getattr(prior, 'station_windows', {}).get('S5_POPLITEAL', ())
         self._landmarks = np.array([*landmarks, np.mean(popliteal) if len(popliteal) else np.nan])
         self._ou_cache = None
+        self._compression_axis_neutral = None
+        self._null_log_boost = None
         self._nominal_knots = prior.nominal_knots
         self.reset()
 
@@ -543,6 +548,12 @@ class DynamicFactorGraphReader:
         ou_index = (3 * design.roles[:, None] + np.arange(3)).ravel()
         mean_ou = np.stack([branch.ou_mean[ou_index].reshape(n, 3) for branch in branches])
         world += (local @ mean_ou[..., None])[..., 0]
+        # Optional acquisition-model correction around the nominal contact
+        # load. Its neutral axis is fixed from the first public view.
+        if self._compression_axis_neutral is not None and frame.force != 2.4:
+            response = np.array([.12 if role in ARTERY else .27 for role in design.roles])
+            depth_axis = (dpose @ self._compression_axis_neutral).reshape(mat.shape)
+            world -= (frame.force - 2.4) * response[:, None] * depth_axis
         elevation = frame.probe.rotation[:, 1]
         plane_offset = (world - frame.probe.origin_mm) @ elevation
         plane_slope = tangent @ elevation
@@ -616,7 +627,8 @@ class DynamicFactorGraphReader:
         covariance = pred.variance + .5 * (projected + projected.T)
         return _score_associations(frame.echoes, design.roles, pred.image, covariance, pred.visible,
                                    4.7 + frame.probe.speed_mm_s * .06, frame.force, frame.probe.dwell_s,
-                                   self.caliber_mean_mm, self.caliber_std_mm, self.topk)
+                                   self.caliber_mean_mm, self.caliber_std_mm, self.topk,
+                                   null_log_boost=self._null_log_boost)
 
     def _discount(self, frame):
         if self.disable_discount:

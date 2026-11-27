@@ -62,6 +62,8 @@ RECHECK_ARMS = ('direct_continue', 'time_matched_reshoot', 'active_recheck')
 RECHECK_PREFIX_FRAMES = 4
 RECHECK_FRAMES = 8
 _RECHECK_INTERVALS_S = (.18, .18, .18, .72, .18, .18, .18)
+RECHECK_PROTOCOLS = ('matched_dwell', 'matched_pressure')
+_RECHECK_PULSE_THRESHOLD_S = .35
 
 
 def _read_only(array: np.ndarray) -> np.ndarray:
@@ -644,18 +646,28 @@ class DynamicScanSimulator:
     def episode(self, source_id: str, seed: int, *, benchmark: str = 'dynamic', offset_mm: float = 0.,
                 station_id: str | None = None, frames: int = 8,
                 augment: DifficultyProfile | None = None,
-                recheck: str | None = None) -> ScanEpisode:
+                recheck: str | None = None,
+                recheck_protocol: str | None = None) -> ScanEpisode:
         """Render one tape; only train-source station tapes may augment the material prior.
 
         ``recheck`` selects the paired Step 3R acquisition arm.  It is kept
         separate from the historical ``retroactive`` tape so that the latter
         remains byte-for-byte reproducible when ``recheck`` is ``None``.
+        ``recheck_protocol='matched_dwell'`` opts into the fair primary
+        active-vs-equal-time schedule. ``matched_pressure`` keeps the same
+        dwell schedule while applying the matched 4.5/4.5/2.4/2.4 N suffix
+        pressure waveform. Omitting the protocol retains the original paired
+        arm dwell and pressure semantics.
         Paired arms are restricted to the LOAO_OPEN3D training sources, use a
         fixed eight-frame schedule, and share their first four acquisitions.
         """
         frames = operator.index(frames)
         if benchmark not in _BENCHMARKS or frames < 1 or not np.isfinite(offset_mm):
             raise ValueError('invalid tape benchmark, frame count, or offset')
+        if recheck_protocol is not None and recheck_protocol not in RECHECK_PROTOCOLS:
+            raise ValueError(f'unknown Step 3R recheck protocol: {recheck_protocol!r}')
+        if recheck_protocol is not None and recheck is None:
+            raise ValueError('recheck_protocol requires a named Step 3R recheck arm')
         if recheck is not None:
             if recheck not in RECHECK_ARMS:
                 raise ValueError(f'unknown Step 3R recheck arm: {recheck!r}')
@@ -729,6 +741,9 @@ class DynamicScanSimulator:
         station_scan = benchmark in ('station', 'conformal')
         sweep_scan = benchmark in ('dynamic', 'offset')
         dt = .18 if station_scan or sweep_scan else .16
+        matched_dwell = recheck_protocol == 'matched_dwell'
+        matched_pressure = recheck_protocol == 'matched_pressure'
+        matched_schedule = matched_dwell or matched_pressure
         if recheck is not None:
             # ``dt`` remains the public per-frame cadence field.  The first
             # value is the startup cadence, while the fourth-to-fifth sample
@@ -781,7 +796,10 @@ class DynamicScanSimulator:
         protocol_views = []
         protocol_forces = []
         protocol_dwell = []
+        protocol_pulse_ordinals = []
+        protocol_frame_dt = []
         protocol_apertures = []
+        pulse_ordinal = 0
         # Broad GP draws can transport distant knots into the local view.
         # In every case the acquisition, including the anchor, is chosen
         # without looking at the resulting geometry or rendered echoes.
@@ -830,7 +848,7 @@ class DynamicScanSimulator:
                     h = h_start
                     desired_view = first_view
                     pitch = 0.
-                    force = 2.4
+                    force = 4.5 if matched_pressure and step < cutoff + 2 else 2.4
                 else:
                     # The partner was selected from the same finite skin
                     # feasibility mask as first_view, exactly 45 degrees away
@@ -838,7 +856,12 @@ class DynamicScanSimulator:
                     h = h_start
                     desired_view = recheck_view
                     pitch = 0.
-                    force = 4.5 if step < cutoff + 2 else 2.4
+                    # Matched protocols use the same waveform in the static
+                    # and active arms.  The historical arm retains its earlier
+                    # active compression probe schedule.
+                    force = (2.4 if matched_dwell else
+                             4.5 if matched_pressure and step < cutoff + 2 else
+                             4.5 if step < cutoff + 2 else 2.4)
             elif benchmark == 'retroactive':
                 in_recheck = step >= cutoff
                 # Brief low-force holds only, moving by one overlapping
@@ -895,6 +918,22 @@ class DynamicScanSimulator:
                 dwell += current_dt
                 if recheck is None and benchmark == 'retroactive' and not in_recheck:
                     dwell = min(dwell, .32)
+            if matched_schedule:
+                # The 0.72 s interval is a submission-time transit/wait
+                # interval, not an acoustically usable dwell.  Equal-time
+                # stationary and active arms therefore begin the suffix at
+                # zero usable dwell, while a translating direct arm never
+                # receives pulse credit at all.
+                if step < cutoff:
+                    dwell = min(dwell, .18)
+                elif recheck == 'direct_continue' or step == cutoff:
+                    dwell = 0.
+                else:
+                    dwell = .18 * (step - cutoff)
+            pulse_this_frame = dwell >= _RECHECK_PULSE_THRESHOLD_S
+            if pulse_this_frame:
+                pulse_ordinal += 1
+            pulse_number = pulse_ordinal if pulse_this_frame else None
             # Transport the neutral probe with the prescribed motion only.
             # Static tapes use the exact nominal contact, bit-independent of
             # which source knots survive the offset geometry intervention.
@@ -951,6 +990,8 @@ class DynamicScanSimulator:
                 protocol_views.append(int(view))
                 protocol_forces.append(float(force))
                 protocol_dwell.append(float(dwell))
+                protocol_pulse_ordinals.append(pulse_number)
+                protocol_frame_dt.append(float(current_dt))
                 protocol_apertures.append(np.asarray(rest_aperture, dtype=float).copy())
         return ScanEpisode(source_id, station_id, tuple(tape), h_start, {
             'benchmark': benchmark,
@@ -969,6 +1010,9 @@ class DynamicScanSimulator:
             'rewindow_step': cutoff if retro_echo_counts is not None and frames > 1 else None,
             'echo_counts_by_rewindow': retro_echo_counts,
             'recheck_protocol': recheck is not None,
+            'recheck_protocol_name': (recheck_protocol if recheck_protocol is not None
+                                      else 'legacy' if recheck is not None else None),
+            'recheck': recheck,
             'recheck_arm': recheck,
             'recheck_prefix_frames': RECHECK_PREFIX_FRAMES if recheck is not None else None,
             'recheck_commit_frame_index': frames - 1 if recheck is not None else None,
@@ -978,10 +1022,26 @@ class DynamicScanSimulator:
             # fourth-to-fifth acquisition therefore has a 0.72 s transit gap.
             'recheck_acquisition_times_s': (protocol_times.tolist() if protocol_times is not None else None),
             'recheck_intervals_s': _RECHECK_INTERVALS_S if recheck is not None else None,
+            'recheck_frame_dt_s': (protocol_frame_dt if recheck is not None else None),
             'recheck_h_mm': (protocol_h if recheck is not None else None),
             'recheck_view_indices': (protocol_views if recheck is not None else None),
             'recheck_force_N': (protocol_forces if recheck is not None else None),
             'recheck_dwell_s': (protocol_dwell if recheck is not None else None),
+            'recheck_pulse_ordinal': (protocol_pulse_ordinals if recheck is not None else None),
+            'recheck_expected_schedule': (
+                [{'frame': i, 'dwell_s': float(dwell_s), 'force_N': float(force_n),
+                  'pulse_ordinal': pulse}
+                 for i, (dwell_s, force_n, pulse) in enumerate(
+                     zip(protocol_dwell, protocol_forces, protocol_pulse_ordinals, strict=True))]
+                if recheck is not None else None),
+            'recheck_primary_pair': (
+                ('time_matched_reshoot and active_recheck share a low-force 2.4 N waveform; '
+                 'active differs by feasible 45 degree rewindow only')
+                if matched_dwell else
+                ('time_matched_reshoot and active_recheck share 4.5 N on suffix frames 4/5 '
+                 'and 2.4 N on suffix frames 6/7; active differs by feasible 45 degree '
+                 'rewindow only')
+                if matched_pressure else None),
             'recheck_aperture_xyz_mm': (np.asarray(protocol_apertures).tolist()
                                         if recheck is not None else None),
             'recheck_route_travel_mm': (
