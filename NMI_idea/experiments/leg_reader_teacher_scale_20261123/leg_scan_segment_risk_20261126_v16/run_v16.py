@@ -294,7 +294,7 @@ def _oblique_parity(scene, surface, station, sector):
     return delta
 
 
-def _execute_arms(live, station, menu, approaches, before, after):
+def _execute_arms(live, station, menu, approaches, before, after, *, echo_packets=False, additional=None):
     scan = live.scan
     surface = scan.env.scanner.surface
     actual = {}
@@ -302,6 +302,10 @@ def _execute_arms(live, station, menu, approaches, before, after):
         belief = after if arm.startswith("read_") else before
         chosen, scores = segment.choose(surface, station, menu, approaches, belief, arm.endswith("_full"))
         actual[arm] = {"index": chosen, "scores": scores}
+    if additional is not None:
+        if set(actual) & set(additional):
+            raise ValueError("Additional arms may not replace the frozen controls")
+        actual.update(additional)
     executed = {}
     for i in sorted({result["index"] for result in actual.values()}):
         a = menu[i]
@@ -320,7 +324,7 @@ def _execute_arms(live, station, menu, approaches, before, after):
     # Hidden anatomy is accessed after every arm's action has been selected.
     scene = physics.ObliqueScene(surface, scan.tape.layout, station)
     parity = _oblique_parity(scene, surface, station, int(scan.node.sector))
-    graded = {i: physics.acquire(scene, f, a, first_pulse, p, t, motion.CLOCK_S)
+    graded = {i: physics.acquire(scene, f, a, first_pulse, p, t, motion.CLOCK_S, echo_packet=echo_packets)
               for i, (f, a, p, t, _) in executed.items()}
     for arm in actual:
         actual[arm]["result"] = graded[actual[arm]["index"]]
@@ -337,7 +341,7 @@ def record_belief(b):
             "tangents": b.tangents.tolist(), "objects": b.objects}
 
 
-def job(case, region, band):
+def job(case, region, band, *, echo_packets=False, additional_planner=None):
     live, before, reason = _prepare(case, region)
     scan = live.scan
     out = {"case": asdict(case), "region": region + 1, "band": band,
@@ -368,15 +372,25 @@ def job(case, region, band):
     # A denied evidence block cannot update either the object belief or atlas weights.
     if record_read(before) != public_prefix or branch.scan.tape.layout is not scan.tape.layout:
         raise RuntimeError("The shared prefix was mutated during its probe")
-    answer = _execute_arms(branch, station, menu, approaches, masked, received)
+    additional, public_beliefs = (None, None)
+    if additional_planner is not None:
+        additional, public_beliefs = additional_planner(
+            before, live, read, branch, station, keys, reference, menu, approaches)
+    answer = _execute_arms(branch, station, menu, approaches, masked, received,
+                           echo_packets=echo_packets, additional=additional)
     if sha(fixed) != menu_id or public_prefix == record_read(read):
         raise RuntimeError("Menu mutated or the real probe did not acquire observations")
     truth = [int(scan.node.reader.frames[f][3][j]) for f, j in keys]
+    extra = {}
+    if echo_packets:
+        extra["anchor_geometry"] = [{"center": c.tolist(), "tangent": t.tolist()} for c, t in reference]
+    if public_beliefs is not None:
+        extra["repaired_beliefs"] = public_beliefs
     return out | {"object_keys": keys, "old_object_truth_audit": truth, "candidate_menu": fixed,
                   "menu_sha256": menu_id, "prefix_sha256": public_prefix, "post_sha256": record_read(read),
                   "masked": record_belief(masked), "read": record_belief(received), "probe": probe_log,
                   "new_frames": int(branch.scan.node.tick - scan.node.tick),
-                  "new_echoes": int(np.sum(read.public["frames"] >= scan.node.tick))} | answer
+                  "new_echoes": int(np.sum(read.public["frames"] >= scan.node.tick))} | answer | extra
 
 
 def write_gzip(path, value):

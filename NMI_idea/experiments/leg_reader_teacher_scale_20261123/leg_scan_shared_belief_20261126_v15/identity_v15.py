@@ -19,11 +19,18 @@ from track_state import request
 
 
 FORMAT = "leg_scan_shared_identity_v15"
+REVISED_FORMAT = "leg_scan_shared_identity_v15_revised"
 REGIONS = (3, 4, 5)
 WIDTH = 177
 CONTEXT_WIDTH = 40
 CASE_WIDTH = 16
 RESIDUAL = 6.
+# These are deliberately fixed protocol constants rather than learned global
+# gains.  The revised reader is an opt-in experiment and must therefore be
+# portable between the CUDA fit and the NumPy deployment path.
+REVISED_POOL_CORRELATION = .55
+REVISED_POOL_CAP = 2.5
+REVISED_CLEAN_QUALITY = .50
 ROLE_LABELS = (0, 1, 2, 3, 4, 5, -1, -2)
 PUBLIC_KEYS = ("x", "prior", "roles", "track", "frame", "slot", "region",
                "station", "sector", "xy", "quality")
@@ -119,6 +126,9 @@ class Graph:
     group_rep: np.ndarray
     group_weight: np.ndarray
     scene: np.ndarray
+    # Public view-correlation factor used only by the revised pool.  The
+    # default keeps hand-built/testing graphs compatible with the old schema.
+    view_correlation: object = None
 
 
 def build_graph(snapshot):
@@ -195,9 +205,28 @@ def build_graph(snapshot):
     scene = _weighted_mean(scene_values[rows[group_rep]], group_region, group_weight, 3)
 
     view = _representatives(object_index, station[rows], sector[rows], frame[rows], signal[rows])
+    view_frame = frame[rows[view]].astype(np.float32)
+    view_sector = sector[rows[view]].astype(np.float32)
+    view_group = group_of_row[view]
+    group_frame = np.zeros(len(group_region), dtype=np.float32)
+    group_sector = np.zeros(len(group_region), dtype=np.float32)
+    for g in range(len(group_region)):
+        at = np.flatnonzero(view_group == g)
+        if len(at):
+            group_frame[g] = np.median(view_frame[at])
+            group_sector[g] = view_sector[at[0]]
+    frame_delta = np.abs(view_frame - group_frame[view_group])
+    sector_delta = np.abs(view_sector - group_sector[view_group])
+    sector_delta = np.minimum(sector_delta, 24. - sector_delta)
+    # Close-in-time and close-in-angle views are correlated, but the factor
+    # is intentionally non-constant within a group so it cannot cancel out
+    # during weight normalization.
+    view_correlation = (0.15 + .85 * np.exp(-frame_delta / 2.) *
+                        (0.40 + .60 * np.exp(-sector_delta / 3.))).astype(np.float32)
     return Graph(x[rows], context, prior[rows].astype(np.float32, copy=False), roles[rows], rows,
                  objects, object_index, int(object_index.max())+1, view, signal[rows[view]],
-                 group_of_row, group_region, group_rep, group_weight.astype(np.float32), scene)
+                 group_of_row, group_region, group_rep, group_weight.astype(np.float32), scene,
+                 view_correlation)
 
 
 def load_reader(path):
@@ -210,6 +239,27 @@ def load_reader(path):
     for key in ("center", "scale", "context_center", "context_scale"):
         value[key] = np.asarray(value[key], dtype=np.float32)
     value["weights"] = {k: np.asarray(v, dtype=np.float32) for k, v in value["weights"].items()}
+    return value
+
+
+def load_revised_reader(path):
+    """Load an opt-in revised reader without widening the legacy loader.
+
+    A revised export has its own format marker.  Refusing a legacy bundle here
+    prevents an accidental comparison in which the revised pooling code is
+    silently applied to the frozen v15 weights.
+    """
+    path = Path(path)
+    if path.is_dir():
+        path /= "reader.json"
+    value = json.loads(path.read_text())
+    if value.get("format") != REVISED_FORMAT or value.get("width") != WIDTH:
+        raise ValueError(f"Unsupported revised shared identity reader at {path}")
+    for key in ("center", "scale", "context_center", "context_scale"):
+        value[key] = np.asarray(value[key], dtype=np.float32)
+    value["weights"] = {k: np.asarray(v, dtype=np.float32) for k, v in value["weights"].items()}
+    if value.get("pool_mode") != "view_dedup_correlated_bounded_v1":
+        raise ValueError("Revised reader has no recognized pooling protocol")
     return value
 
 
@@ -240,6 +290,74 @@ def numpy_encode(model, graph):
 def numpy_pool(model, graph, logits, shared):
     scores = np.full(len(graph.group_region), -1.e4, dtype=np.float32)
     np.maximum.at(scores, graph.group_of_row, logits)
+    top = np.full(3, -1.e4, dtype=np.float32)
+    np.maximum.at(top, graph.group_region, scores)
+    count = np.bincount(graph.group_region, minlength=3).astype(np.float32)
+    mean = np.bincount(graph.group_region, weights=scores, minlength=3).astype(np.float32)
+    summary = np.column_stack((np.eye(3, dtype=np.float32), top.clip(-10., 10.)/5.,
+                               mean / np.maximum(count, 1.)/5., np.log1p(count)/5.))
+    u = np.column_stack((np.broadcast_to(shared, (3, len(shared))), summary))
+    null = _dense(_silu(_dense(u, model, "unknown1")), model, "unknown2")[:, 0]
+    return scores, null
+
+
+def _revised_view_rows(graph):
+    """Return the view-deduplicated rows and bounded public weights.
+
+    ``Graph.view_rows`` is the public station/sector representative set.  It
+    is intentionally used here instead of re-deriving representatives from
+    hidden labels, so this remains a public-observation-only readout.
+    """
+    rows = np.asarray(graph.view_rows, dtype=np.int64)
+    if len(rows):
+        correlation = getattr(graph, "view_correlation", None)
+        if correlation is None:
+            # Compatibility fallback for tiny hand-built graphs.  Real graphs
+            # carry the public time/sector-derived factor above.
+            correlation = np.ones(len(rows), dtype=np.float32)
+        return (rows, np.clip(np.asarray(graph.view_weight, dtype=np.float32), .05, 1.),
+                np.clip(np.asarray(correlation, dtype=np.float32), .15, 1.))
+    # A graph normally has at least one view.  The fallback keeps the helper
+    # total for tiny synthetic graphs used by tests and diagnostics.
+    rows = np.arange(len(graph.rows), dtype=np.int64)
+    return rows, np.ones(len(rows), dtype=np.float32), np.ones(len(rows), dtype=np.float32)
+
+
+def revised_group_pool(graph, logits, *, correlation=REVISED_POOL_CORRELATION,
+                       cap=REVISED_POOL_CAP):
+    """Pool deduplicated views with correlation discount and a capped residual.
+
+    The old path uses a group max, which lets a repeated/aliased echo dominate
+    a whole station.  Here each station/sector representative contributes a
+    bounded robust residual around its weighted mean; repeated representatives
+    receive a correlation discount.  The returned scores are group scores in
+    graph-local group order, matching ``numpy_pool_revised`` and the CUDA
+    implementation in ``reader_fit_v15``.
+    """
+    rows, weight, correlation_factor = _revised_view_rows(graph)
+    group = np.asarray(graph.group_of_row, dtype=np.int64)[rows]
+    n_group = len(graph.group_region)
+    count = np.bincount(group, minlength=n_group).astype(np.float32)
+    effective = weight / (1. + float(correlation) * correlation_factor)
+    effective /= (1. + float(correlation) * np.maximum(count[group] - 1., 0.))
+    total = np.bincount(group, weights=effective, minlength=n_group).astype(np.float32)
+    center = np.bincount(group, weights=effective * np.asarray(logits, dtype=np.float32)[rows],
+                         minlength=n_group).astype(np.float32)
+    center /= np.maximum(total, 1.e-6)
+    residual = np.tanh((np.asarray(logits, dtype=np.float32)[rows] - center[group]) / 2.)
+    robust = np.bincount(group, weights=effective * residual, minlength=n_group).astype(np.float32)
+    robust /= np.maximum(total, 1.e-6)
+    scores = center + float(cap) * robust
+    return np.clip(scores, -10., 10.)
+
+
+def numpy_pool_revised(model, graph, logits, shared):
+    """NumPy export path for the opt-in revised reader."""
+    scores = revised_group_pool(
+        graph, logits,
+        correlation=float(model.get("pool_correlation", REVISED_POOL_CORRELATION)),
+        cap=float(model.get("pool_cap", REVISED_POOL_CAP)),
+    )
     top = np.full(3, -1.e4, dtype=np.float32)
     np.maximum.at(top, graph.group_region, scores)
     count = np.bincount(graph.group_region, minlength=3).astype(np.float32)
@@ -299,6 +417,105 @@ def score_snapshot(model, snapshot, locked=None, *, graph=None):
             "object_id": objects, "winner_rows": winner, "selected_rows": chosen}
 
 
+def score_snapshot_revised(model, snapshot, locked=None, *, graph=None):
+    """Opt-in revised score with clean-frame selection.
+
+    Candidate probabilities still come from group-level public evidence.  The
+    row submitted for a group is selected separately, preferring a clean
+    measured frame whose explicit role posterior is non-artifact.  This keeps
+    a high-scoring artifact from being used as the representative row while
+    leaving the frozen ``score_snapshot`` path byte-for-byte untouched.
+    """
+    n = len(snapshot["region"])
+    identity = np.asarray(snapshot["prior"], dtype=np.float32).copy()
+    roles = np.asarray(snapshot["roles"], dtype=np.float32).copy()
+    candidate = np.zeros(n, dtype=np.float32)
+    unknown = np.ones(6, dtype=np.float32)
+    unknown[:3] = 0.
+    winner = np.full(6, -1, dtype=int)
+    chosen = winner.copy()
+    clean_winner = winner.copy()
+    objects = np.asarray(snapshot["track"], dtype=int).copy()
+    graph = build_graph(snapshot) if graph is None else graph
+    if graph is None:
+        return {"identity_score": identity, "role_posterior": roles,
+                "candidate_probability": candidate, "unknown_probability": unknown,
+                "object_id": objects, "winner_rows": winner,
+                "selected_rows": chosen, "clean_winner_rows": clean_winner}
+    z, role_logits, shared = numpy_encode(model, graph)
+    if locked:
+        for j, i in enumerate(graph.rows):
+            key = (int(snapshot["frame"][i]), int(snapshot["slot"][i]))
+            if key in locked:
+                z[j] = locked[key]
+    scores, null = numpy_pool_revised(model, graph, z, shared)
+    temperature = model.get("temperature", 1.)
+    threshold = model.get("threshold", .30)
+    identity[graph.rows] = z
+    role_post = softmax(role_logits, axis=1)
+    roles[graph.rows] = role_post
+    objects = graph.objects
+    # Clean-frame selection is deliberately independent of pooling.  The
+    # public quality field and non-artifact role posterior are the only gates.
+    quality = np.asarray(snapshot["quality"], dtype=np.float32)[graph.rows]
+    artifact = role_post[:, -2:].sum(axis=1)
+    clean = (quality >= float(model.get("clean_quality", REVISED_CLEAN_QUALITY))) & (artifact < .50)
+    row_score = z + .20 * np.log(np.maximum(quality, .02)) + .30 * np.log(np.maximum(1. - artifact, .02))
+    clean_best = np.full(len(scores), len(z), dtype=int)
+    clean_rows = np.flatnonzero(clean)
+    for g in range(len(scores)):
+        members = np.flatnonzero(graph.group_of_row == g)
+        eligible = members[clean[members]]
+        if len(eligible):
+            clean_best[g] = int(eligible[np.argmax(row_score[eligible])])
+    clean_winner[:] = -1
+    posterior = np.zeros(len(scores), dtype=np.float32)
+    for r in range(3):
+        i = np.flatnonzero(graph.group_region == r)
+        if not len(i):
+            continue
+        p = softmax(np.r_[scores[i], null[r]] / temperature)
+        posterior[i] = p[:-1]
+        region = r + REGIONS[0]
+        g = i[np.argmax(p[:-1])]
+        # Winner is a public control/debug proposal.  Submission is kept
+        # separate and is rejected if no clean frame exists for this group.
+        members = np.flatnonzero(graph.group_of_row == g)
+        public = int(members[np.argmax(z[members])]) if len(members) else -1
+        winner[region] = graph.rows[public] if public >= 0 else -1
+        clean_winner[region] = graph.rows[clean_best[g]] if clean_best[g] < len(z) else -1
+        unknown[region] = p[-1]
+        if (clean_best[g] < len(z) and
+                posterior[g] >= max(unknown[region], threshold)):
+            chosen[region] = graph.rows[clean_best[g]]
+    candidate[graph.rows] = posterior[graph.group_of_row]
+    return {"identity_score": identity, "role_posterior": roles,
+            "candidate_probability": candidate, "unknown_probability": unknown,
+            "object_id": objects, "winner_rows": winner, "selected_rows": chosen,
+            "clean_winner_rows": clean_winner}
+
+
+def predict_revised(model, snapshot, baseline_decision, *, locked=None):
+    result = score_snapshot_revised(model, snapshot, locked)
+    late = np.asarray(snapshot["region"]) >= REGIONS[0]
+    score = baseline_decision["score"].copy()
+    peak = baseline_decision["winner_score"].copy()
+    target = baseline_decision["target"].copy()
+    roles = baseline_decision["role_posterior"].copy()
+    roles[late] = result["role_posterior"][late]
+    score[late], peak[late] = -1., -1.
+    target[late] = .50 * expit(result["identity_score"][late]) + .50 * roles[late, 0]
+    for r in REGIONS:
+        i, j = result["winner_rows"][r], result["selected_rows"][r]
+        if i >= 0:
+            peak[i] = result["candidate_probability"][i]
+        if j >= 0:
+            score[j] = result["candidate_probability"][j]
+    return baseline_decision | result | {"score": score, "winner_score": peak, "target": target,
+                                         "role_posterior": roles, "submit_score": score,
+                                         "track_id": baseline_decision.get("track_id", snapshot["track"])}
+
+
 def predict(model, snapshot, baseline_decision, *, locked=None):
     result = score_snapshot(model, snapshot, locked)
     late = np.asarray(snapshot["region"]) >= REGIONS[0]
@@ -329,16 +546,19 @@ def latch_scores(source, result, keys=None):
             if keys is None or key in keys}
 
 
-def apply(read, model, legacy_reader, legacy_mode="new", *, locked=None):
+def apply(read, model, legacy_reader, legacy_mode="new", *, locked=None, reader_mode="legacy"):
+    if reader_mode not in ("legacy", "revised"):
+        raise ValueError(f"Unknown v15 reader mode: {reader_mode}")
+    predictor = predict_revised if reader_mode == "revised" else predict
     if model is None or legacy_mode != "new" or not len(read.public["frames"]):
         baseline = deployment(read, legacy_reader, legacy_mode)
-        decision = baseline if model is None else predict(model, public_snapshot(read, legacy_reader),
-                                                          baseline, locked=locked)
+        decision = baseline if model is None else predictor(model, public_snapshot(read, legacy_reader),
+                                                            baseline, locked=locked)
     else:
         # v13 deployment copies these three fields from v10 before replacing
         # only the late regions. Their late entries are replaced below.
         baseline = read.decision | {k: read.old[k] for k in ("score", "winner_score", "target")}
-        decision = predict(model, public_snapshot(read, legacy_reader), baseline, locked=locked)
+        decision = predictor(model, public_snapshot(read, legacy_reader), baseline, locked=locked)
     hypothesis_decision = decision
     if "object_id" in decision:
         hypothesis_decision = decision | {"track_id": decision["object_id"]}

@@ -101,7 +101,7 @@ def public_delivery(frames):
     return rows[selected][:2] if weights[selected].max() >= .35 else None
 
 
-def acquire(scene, scan, sweep, start_tick, approach, travel, clock):
+def acquire(scene, scan, sweep, start_tick, approach, travel, clock, *, echo_packet=False):
     target = (scene.station, sweep.sector)
     origin = scene.surface.world(*target)
     if (scan.node.station, scan.node.sector) != target or not scene.surface.legal(*target):
@@ -110,6 +110,7 @@ def acquire(scene, scan, sweep, start_tick, approach, travel, clock):
     if start_tick <= scan.node.tick + len(settle) or start_tick + PULSES >= len(scan.tape.tape.normal):
         raise RuntimeError("Acoustic replay clock does not cover the settled trajectory")
     frames = []
+    public_frames = []
     previous = base_frame(sweep.sector)
     for frame in settle:
         step = Rotation.from_matrix(frame @ previous.T).magnitude()
@@ -132,6 +133,9 @@ def acquire(scene, scan, sweep, start_tick, approach, travel, clock):
                                          contact_quality=coupling)
         world = origin + xy @ frame[:, (0, 2)].T
         frames.append((xy, labels, q, world))
+        if echo_packet:
+            public_frames.append({"image_mm": xy.tolist(), "quality": float(q),
+                                  "plane": frame.tolist(), "tick": int(tick)})
     selection = public_delivery(frames)
     label = None if selection is None else int(frames[selection[0]][1][selection[1]])
     truth = scene.true_rule(origin, sweep)
@@ -146,4 +150,13 @@ def acquire(scene, scan, sweep, start_tick, approach, travel, clock):
                   "pulse_ticks": [start_tick, start_tick + PULSES - 1],
                   "echo_labels": [frame[1].tolist() for frame in frames],
                   "program_ticks": approach.ticks + len(settle) + PULSES})
+    if echo_packet:
+        bridge = scan.env.material.atlas
+        mapped = bridge.map_pose(scene.station, sweep.sector, depth_mm=0.) if bridge is not None else None
+        truth["public_echo_packet"] = {
+            "origin_mm": origin.tolist(), "frames": public_frames,
+            "station": int(scene.station), "sector": int(sweep.sector),
+            "material_contact": None if mapped is None else {
+                "xy_mm": [mapped.x_mm, mapped.y_mm], "basis": mapped.basis.tolist(),
+                "registration_error_mm": mapped.registration_error_mm}}
     return truth

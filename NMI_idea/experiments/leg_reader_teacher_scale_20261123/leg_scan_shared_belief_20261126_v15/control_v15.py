@@ -1,5 +1,6 @@
 """Identity-aware public acquisition on the existing checked contact chart."""
 
+from copy import copy
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -175,7 +176,30 @@ def _missing_request(live, read, region):
                    station, sector, risk, state)
 
 
-def _review(live, read, seen):
+def _can_rejoin(scan, outbound, origin):
+    """Check the return from a proposed pose without taking any observations."""
+    if (outbound.station, outbound.sector) == origin:
+        return True
+    finish = copy(scan)
+    finish.node = copy(scan.node)
+    finish.node.station = outbound.station
+    finish.node.sector = outbound.sector
+    finish.node.tick += outbound.ticks
+    finish.node.distance += outbound.budget_distance_mm
+    return plan(finish, *origin, dwell=0) is not None
+
+
+def _checked_opening(scan, station, sectors, dwell, origin):
+    if origin is None:
+        return _openings(scan, station, sectors, dwell)
+    for sector in sectors:
+        outbound = plan(scan, station, int(sector), dwell=dwell)
+        if outbound is not None and _can_rejoin(scan, outbound, origin):
+            return int(sector), outbound
+    return None
+
+
+def _review(live, read, seen, require_rejoin=False):
     windows = _Windows(live, read)
     scan, result = live.scan, []
     for r, q in read.hypotheses.items():
@@ -214,7 +238,8 @@ def _review(live, read, seen):
                 dwell = 5
             legal = np.flatnonzero(windows.surface.valid[s] if order is None else windows.surface.valid[s] & order)
             order = legal[np.argsort(-value[legal], kind="stable")]
-            chosen = _openings(scan, s, order, dwell)
+            origin = (int(scan.node.station), int(scan.node.sector)) if require_rejoin else None
+            chosen = _checked_opening(scan, s, order, dwell, origin)
             if chosen is not None:
                 sector, path = chosen
                 result.append(Program(r, name, s, sector, anchor, index, float(value[sector]), path, key))
@@ -312,13 +337,18 @@ class Controller:
     vectors = staticmethod(vectors)
     chooser = staticmethod(chooser)
 
-    def __init__(self, reader, legacy_reader, legacy_mode="new"):
+    def __init__(self, reader, legacy_reader, legacy_mode="new", *, reader_mode="legacy", require_rejoin=False):
+        if reader_mode not in ("legacy", "revised"):
+            raise ValueError(f"Unknown v15 reader mode: {reader_mode}")
         self.reader = reader
         self.legacy_reader = legacy_reader
         self.legacy_mode = legacy_mode
+        self.reader_mode = reader_mode
+        self.require_rejoin = require_rejoin
 
     def read(self, live):
-        read = identity_v15.apply(tr.ENGINE.read(live), self.reader, self.legacy_reader, self.legacy_mode)
+        read = identity_v15.apply(tr.ENGINE.read(live), self.reader, self.legacy_reader, self.legacy_mode,
+                                  reader_mode=self.reader_mode)
         hypotheses = dict(read.hypotheses)
         for r in REGIONS:
             if r not in hypotheses and live.frontier >= live.ends[r]:
@@ -328,13 +358,15 @@ class Controller:
         return replace(read, hypotheses=hypotheses)
 
     def menu(self, live, read, seen=frozenset()):
-        return _review(live, read, seen)
+        return _review(live, read, seen, self.require_rejoin)
 
     def execute(self, live, read, task, offset=None):
         branch = live.fork() if offset is None else fork_on_tape(live, offset)
         scan = branch.scan
         origin = (scan.node.station, scan.node.sector)
         start, mm = int(scan.node.tick), float(scan.node.distance)
+        if self.require_rejoin and not _can_rejoin(scan, task.path, origin):
+            raise ValueError("Review has no budgeted return to its scan pose")
         steps = [move(scan, task.path)]
         picked, heard = [], []
         current, index = read, task.index
@@ -366,7 +398,7 @@ class Controller:
                 value = _merit(f)
                 sectors = np.flatnonzero(windows.surface.valid[look])
                 order = sectors[np.argsort(-value[sectors], kind="stable")]
-                admitted = _openings(scan, look, order, 2)
+                admitted = _checked_opening(scan, look, order, 2, origin if self.require_rejoin else None)
                 if admitted is None:
                     break
                 sector, path = admitted
