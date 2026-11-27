@@ -192,13 +192,16 @@ class TrainingAnatomyBank:
     provenance: Mapping[str, Any]
 
     @classmethod
-    def load(cls) -> "TrainingAnatomyBank":
-        """Load the four training sources plus native graph, CT profiles and bone field."""
+    def load(cls, *, source_ids: tuple[str, ...] | None = None) -> "TrainingAnatomyBank":
+        """Select source rows from the common archive and open only their supplemental assets."""
         import gzip
         import json
 
         from scipy.interpolate import RegularGridInterpolator
-        import trimesh
+
+        selected = frozenset(_ARCHIVE_SOURCE_NAMES if source_ids is None else source_ids)
+        if not selected or selected.difference(_ARCHIVE_SOURCE_NAMES):
+            raise ValueError("source_ids must select registered non-Blender anatomy")
 
         neutral_skin_hash = verify_neutral_smplx_surface_sha256(NEUTRAL_SMPLX_SURFACE_PATH.read_bytes())
 
@@ -212,20 +215,6 @@ class TrainingAnatomyBank:
             archived_links = np.array(pack["links"], dtype=bool, copy=True)
             archived_node_ids = np.array(pack["selected_node_ids"], copy=True)
             ct_bounds = np.array(pack["ct_bounds"], copy=True)
-
-        with np.load(ATLAS_SURFACES_PATH, allow_pickle=False) as pack:
-            legacy_names = pack["names"].tolist()
-            if _DFA_SURFACE not in legacy_names:
-                raise ValueError("original surface inventory lacks the required Open3D DFA")
-        file_hash = hashlib.sha256(OPEN3D_REGISTERED_PATH.read_bytes()).hexdigest()
-        if file_hash != _OPEN3D_REGISTERED_SHA256:
-            raise ValueError("Open3D surface registration does not match archived training geometry")
-        with np.load(OPEN3D_REGISTERED_PATH, allow_pickle=False) as pack:
-            names = pack["names"].tolist()
-            vertices = pack["vertices"]
-            triangles = pack["triangles"]
-            vertex_offsets = pack["vertex_offsets"]
-            triangle_offsets = pack["triangle_offsets"]
 
         with np.load(BONE_OCCUPANCY_PATH, allow_pickle=False) as pack:
             bone_count = np.array(pack["count"], copy=True)
@@ -255,22 +244,11 @@ class TrainingAnatomyBank:
         ):
             raise ValueError("malformed neutral training topology")
 
-        # Reuse the full, already registered atlas/CT centerlines and links.
-        # Reslicing all roles would discard the original gap/edge audit and
-        # accidentally truncate the calf. Slice only the named missing DFA.
-        dfa_mesh_index = names.index(_DFA_SURFACE.split("|", 1)[1])
-        v0, v1 = vertex_offsets[dfa_mesh_index : dfa_mesh_index + 2]
-        f0, f1 = triangle_offsets[dfa_mesh_index : dfa_mesh_index + 2]
-        dfa_mesh = trimesh.Trimesh(vertices=vertices[v0:v1], faces=triangles[f0:f1], process=False)
-        dfa = np.full((n, 3), np.nan, dtype=np.float64)
-        for i in np.flatnonzero((neutral_grid >= -880.) & (neutral_grid <= -480.)):
-            center = _horizontal_section_center(dfa_mesh, float(neutral_grid[i]))
-            if center is not None:
-                dfa[i] = center
-        dfa_supported = np.isfinite(dfa).all(axis=1)
-
+        open3d_provenance = {}
         sources: dict[str, AnatomySource] = {}
         for slot, (source_id, lineage_name) in enumerate(_ARCHIVE_SOURCE_NAMES.items()):
+            if source_id not in selected:
+                continue
             archived = lineage[lineage_name]
             node_names = {node["id"]: node["name"] for node in archived["nodes"]}
             supported = archived_status[slot] > 0
@@ -288,10 +266,17 @@ class TrainingAnatomyBank:
             if source_id == OPEN3DMODEL_RIGHT:
                 if supported[:, VesselRole.DFA].any():
                     raise ValueError("Open3D DFA already present; do not overwrite original evidence")
+                dfa, file_hash = _registered_open3d_dfa(neutral_grid)
+                dfa_supported = np.isfinite(dfa).all(axis=1)
                 xyz[:, VesselRole.DFA] = dfa
                 supported[:, VesselRole.DFA] = dfa_supported
                 chosen_names[dfa_supported, VesselRole.DFA] = _DFA_SURFACE
                 links[:, VesselRole.DFA] = dfa_supported[:-1] & dfa_supported[1:]
+                open3d_provenance = {
+                    "aligned_surface_file": str(ATLAS_SURFACES_PATH),
+                    "open3d_registered_surface_file": str(OPEN3D_REGISTERED_PATH),
+                    "open3d_registered_surface_sha256": file_hash,
+                }
 
             mirror_x = source_id == BODY_PARTS3D_LEFT_MIRRORED
             source_provenance = {
@@ -357,9 +342,7 @@ class TrainingAnatomyBank:
                 "sampled_edges": len(native_graph["sampled_edges"]),
                 "verified_junction_edges": len(native_graph["verified_junction_edges"]),
             },
-            "aligned_surface_file": str(ATLAS_SURFACES_PATH),
-            "open3d_registered_surface_file": str(OPEN3D_REGISTERED_PATH),
-            "open3d_registered_surface_sha256": file_hash,
+            **open3d_provenance,
             "neutral_smplx_surface_file": str(NEUTRAL_SMPLX_SURFACE_PATH),
             "neutral_smplx_surface_sha256": neutral_skin_hash,
             "bone_occupancy_file": str(BONE_OCCUPANCY_PATH),
@@ -401,6 +384,29 @@ class TrainingAnatomyBank:
 def _readonly(array: np.ndarray) -> np.ndarray:
     array.setflags(write=False)
     return array
+
+
+def _registered_open3d_dfa(neutral_grid: np.ndarray) -> tuple[np.ndarray, str]:
+    """Supplement only the missing role; keep archived centers and gaps for the others."""
+    import trimesh
+
+    with np.load(ATLAS_SURFACES_PATH, allow_pickle=False) as pack:
+        if _DFA_SURFACE not in pack["names"].tolist():
+            raise ValueError("original surface inventory lacks the required Open3D DFA")
+    file_hash = hashlib.sha256(OPEN3D_REGISTERED_PATH.read_bytes()).hexdigest()
+    if file_hash != _OPEN3D_REGISTERED_SHA256:
+        raise ValueError("Open3D surface registration does not match archived training geometry")
+    with np.load(OPEN3D_REGISTERED_PATH, allow_pickle=False) as pack:
+        index = pack["names"].tolist().index(_DFA_SURFACE.split("|", 1)[1])
+        v0, v1 = pack["vertex_offsets"][index : index + 2]
+        f0, f1 = pack["triangle_offsets"][index : index + 2]
+        mesh = trimesh.Trimesh(vertices=pack["vertices"][v0:v1], faces=pack["triangles"][f0:f1], process=False)
+    dfa = np.full((len(neutral_grid), 3), np.nan, dtype=np.float64)
+    for i in np.flatnonzero((neutral_grid >= -880.) & (neutral_grid <= -480.)):
+        center = _horizontal_section_center(mesh, float(neutral_grid[i]))
+        if center is not None:
+            dfa[i] = center
+    return dfa, file_hash
 
 
 def _horizontal_section_center(mesh: Any, h_mm: float) -> np.ndarray | None:

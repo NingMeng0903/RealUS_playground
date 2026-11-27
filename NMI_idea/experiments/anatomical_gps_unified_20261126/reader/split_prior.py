@@ -12,6 +12,7 @@ from scipy import sparse
 
 from sim.anatomy_assets import (
     HOLDOUT_SOURCE_ID,
+    LOAO_OPEN3D,
     MEDSEG_RIGHT,
     NYSORA_STATIONS,
     THIGH_NYSORA_Y_BOUNDS_MM,
@@ -54,6 +55,13 @@ _VIEW_ANGLES = np.linspace(-np.pi, np.pi, 72, endpoint=False)
 _VIEW_RAYS = np.column_stack((np.cos(_VIEW_ANGLES), np.sin(_VIEW_ANGLES)))
 _REWINDOW_STEPS = len(_VIEW_ANGLES) // 8  # 45 degrees around the nominal training trunk
 _SWEEP_FORCE_N = (2.4, 3.2, 3.7, 4.1, 4.35, 4.45, 2.6, 2.4)
+
+# Step 3R paired acquisition is deliberately a small, train-only protocol.
+# The strings are part of the runner interface, so keep their spelling stable.
+RECHECK_ARMS = ('direct_continue', 'time_matched_reshoot', 'active_recheck')
+RECHECK_PREFIX_FRAMES = 4
+RECHECK_FRAMES = 8
+_RECHECK_INTERVALS_S = (.18, .18, .18, .72, .18, .18, .18)
 
 
 def _read_only(array: np.ndarray) -> np.ndarray:
@@ -635,11 +643,32 @@ class DynamicScanSimulator:
 
     def episode(self, source_id: str, seed: int, *, benchmark: str = 'dynamic', offset_mm: float = 0.,
                 station_id: str | None = None, frames: int = 8,
-                augment: DifficultyProfile | None = None) -> ScanEpisode:
-        """Render one tape; only train-source station tapes may augment the material prior."""
+                augment: DifficultyProfile | None = None,
+                recheck: str | None = None) -> ScanEpisode:
+        """Render one tape; only train-source station tapes may augment the material prior.
+
+        ``recheck`` selects the paired Step 3R acquisition arm.  It is kept
+        separate from the historical ``retroactive`` tape so that the latter
+        remains byte-for-byte reproducible when ``recheck`` is ``None``.
+        Paired arms are restricted to the LOAO_OPEN3D training sources, use a
+        fixed eight-frame schedule, and share their first four acquisitions.
+        """
         frames = operator.index(frames)
         if benchmark not in _BENCHMARKS or frames < 1 or not np.isfinite(offset_mm):
             raise ValueError('invalid tape benchmark, frame count, or offset')
+        if recheck is not None:
+            if recheck not in RECHECK_ARMS:
+                raise ValueError(f'unknown Step 3R recheck arm: {recheck!r}')
+            if benchmark != 'retroactive' or frames != RECHECK_FRAMES:
+                raise ValueError('Step 3R recheck arms require benchmark=retroactive and exactly eight frames')
+            if source_id not in LOAO_OPEN3D.train_source_ids or source_id not in self._split.train_source_ids:
+                raise ValueError('Step 3R recheck arms require an LOAO_OPEN3D training source in this split')
+            if station_id is None:
+                raise ValueError('Step 3R recheck arms require an explicit supported station')
+            if station_id not in self._windows(source_id) or not self._windows(source_id)[station_id].size:
+                raise ValueError(f'Step 3R recheck station is unsupported for {source_id!r}: {station_id!r}')
+            if augment is not None:
+                raise ValueError('Step 3R recheck arms do not accept material augmentation')
         if offset_mm and benchmark != 'offset':
             raise ValueError('nonzero offset is an intervention for the offset benchmark only')
         if augment is not None and (
@@ -700,6 +729,15 @@ class DynamicScanSimulator:
         station_scan = benchmark in ('station', 'conformal')
         sweep_scan = benchmark in ('dynamic', 'offset')
         dt = .18 if station_scan or sweep_scan else .16
+        if recheck is not None:
+            # ``dt`` remains the public per-frame cadence field.  The first
+            # value is the startup cadence, while the fourth-to-fifth sample
+            # interval is the explicit rewindow transit.  Absolute sample
+            # times are recorded below so a consumer does not infer them from
+            # a convention about the first frame.
+            protocol_times = np.concatenate(([0.], np.cumsum(_RECHECK_INTERVALS_S)))
+        else:
+            protocol_times = None
 
         # Fix the virtual image source and reflector in world space at the
         # opening view. The later window changes the broken-ray incidence.
@@ -739,6 +777,11 @@ class DynamicScanSimulator:
         ou = motion.ou_initial((6,))
         tape = []
         dwell, previous_aperture, dwell_view = 0., None, None
+        protocol_h = []
+        protocol_views = []
+        protocol_forces = []
+        protocol_dwell = []
+        protocol_apertures = []
         # Broad GP draws can transport distant knots into the local view.
         # In every case the acquisition, including the anchor, is chosen
         # without looking at the resulting geometry or rendered echoes.
@@ -751,7 +794,7 @@ class DynamicScanSimulator:
         ii, role_index, indices = ii[finite], role_index[finite], indices[finite]
         rest = rest_knots[indices]
         fixed = np.concatenate((bone, patch if use_shadow else patch[:0]))
-        cutoff = max(1, frames // 2)
+        cutoff = (RECHECK_PREFIX_FRAMES if recheck is not None else max(1, frames // 2))
         retro_echo_counts = None
         if benchmark == 'retroactive':
             retro_echo_counts = {
@@ -759,17 +802,51 @@ class DynamicScanSimulator:
                 for phase in ('pre_rewindow', 'post_rewindow')
             }
         for step in range(frames):
-            t = step * dt
+            current_dt = _RECHECK_INTERVALS_S[max(step - 1, 0)] if recheck is not None else dt
+            t = (float(protocol_times[step]) if protocol_times is not None else step * dt)
             truth, tracker = motion.sample(t)
             desired_view = first_view
-            if benchmark == 'retroactive':
-                recheck = step >= cutoff
+            if recheck is not None:
+                in_recheck = step >= cutoff
+                if not in_recheck:
+                    # Keep the first four acquisitions in one paired prefix.
+                    # The third (zero-indexed) frame returns to the anchor so
+                    # a static re-shoot has an exactly shared first-window
+                    # endpoint.  Low force and the intervening height change
+                    # keep this prefix below the pulse-dwell threshold.
+                    h = h_start if step in (0, cutoff - 1) else h_start - 2.5
+                    desired_view = first_view
+                    pitch = 0.
+                    force = 2.4
+                elif recheck == 'direct_continue':
+                    # A small longitudinal continuation with the original
+                    # window.  Keep the discrete view fixed whenever the
+                    # nominal skin contact remains feasible.
+                    h = h_start + direction * (5. / 3.) * (step - cutoff + 1)
+                    desired_view = first_view
+                    pitch = 0.
+                    force = 2.4
+                elif recheck == 'time_matched_reshoot':
+                    h = h_start
+                    desired_view = first_view
+                    pitch = 0.
+                    force = 2.4
+                else:
+                    # The partner was selected from the same finite skin
+                    # feasibility mask as first_view, exactly 45 degrees away
+                    # on the nominal training trunk.
+                    h = h_start
+                    desired_view = recheck_view
+                    pitch = 0.
+                    force = 4.5 if step < cutoff + 2 else 2.4
+            elif benchmark == 'retroactive':
+                in_recheck = step >= cutoff
                 # Brief low-force holds only, moving by one overlapping
                 # slice before enough dwell has accrued for a pulse summary.
-                h = h_start if recheck else h_start - 2.5 * ((step // 2) % 2)
-                desired_view = recheck_view if recheck else first_view
+                h = h_start if in_recheck else h_start - 2.5 * ((step // 2) % 2)
+                desired_view = recheck_view if in_recheck else first_view
                 pitch = 0.
-                force = 4.5 if recheck else 2.4
+                force = 4.5 if in_recheck else 2.4
             elif sweep_scan:
                 cycle, phase = divmod(step, len(_SWEEP_FORCE_N))
                 travel = min(phase, 3)
@@ -803,17 +880,20 @@ class DynamicScanSimulator:
             target, contacts, costs = (target0, contacts0, costs0) if h == h_start else self._aim(h)
             angle_error = _wrap(_VIEW_ANGLES - _VIEW_ANGLES[desired_view % len(view_indices)])
             view = int(np.argmin(costs + 2. * (angle_error / .18)**2))
-            if benchmark == 'retroactive' and h == h_start:
+            if recheck is not None and np.isfinite(costs[desired_view]):
+                view = desired_view
+            elif recheck is None and benchmark == 'retroactive' and h == h_start:
                 view = desired_view  # preserve the prescribed full 45-degree rewindow
             rest_aperture = contacts[view]
             moved_window = (dwell_view is None or abs(h - dwell_view[0]) > 2.
                             or abs(_wrap(_VIEW_ANGLES[view] - dwell_view[1])) > .10
                             or abs(pitch - dwell_view[2]) > .06)
             if moved_window:
-                dwell, dwell_view = (0. if station_scan or sweep_scan else dt), (h, _VIEW_ANGLES[view], pitch)
+                initial_dwell = 0. if recheck is not None else dt
+                dwell, dwell_view = (0. if station_scan or sweep_scan else initial_dwell), (h, _VIEW_ANGLES[view], pitch)
             else:
-                dwell += dt
-                if benchmark == 'retroactive' and not recheck:
+                dwell += current_dt
+                if recheck is None and benchmark == 'retroactive' and not in_recheck:
                     dwell = min(dwell, .32)
             # Transport the neutral probe with the prescribed motion only.
             # Static tapes use the exact nominal contact, bit-independent of
@@ -828,7 +908,7 @@ class DynamicScanSimulator:
             # not their common rigid transport. The rewindow transit itself
             # is between acquisitions; the first acquired frame has settled.
             speed = (0. if previous_aperture is None or (benchmark == 'retroactive' and step == cutoff)
-                     else float(np.linalg.norm(rest_aperture - previous_aperture) / dt))
+                     else float(np.linalg.norm(rest_aperture - previous_aperture) / current_dt))
             previous_aperture = rest_aperture
             pose = ProbePose(_read_only(aperture.copy()), _read_only(rotation), speed, dwell)
             # Lumen micromotion lives in neutral-world axes transported with
@@ -837,7 +917,7 @@ class DynamicScanSimulator:
                                               compression_compliance_mm_per_N=compression_displacement,
                                               flexion_sliding_mm_per_rad=sliding)
             if step:
-                ou = motion.ou_step(ou, dt)
+                ou = motion.ou_step(ou, current_dt)
             shifted = world[:len(rest)] + np.einsum('nij,nj->ni', orientations[:len(rest)], (response + ou)[role_index])
             posed = np.full((*local_knots.shape, 3), np.nan)
             posed[ii, role_index] = shifted
@@ -854,7 +934,7 @@ class DynamicScanSimulator:
                 pose, force, step, roles,
             )
             if retro_echo_counts is not None:
-                counts = retro_echo_counts['post_rewindow' if recheck else 'pre_rewindow']
+                counts = retro_echo_counts['post_rewindow' if in_recheck else 'pre_rewindow']
                 for targets, ghost in zip(echo_targets, echo_ghosts, strict=True):
                     lumen = bool(targets)
                     counts['ghost_echoes'] += ghost
@@ -865,7 +945,13 @@ class DynamicScanSimulator:
                 h, echo_ghosts,
             )
             tape.append(ScanFrame(observation, pose, float(force), _read_only(tracker.q_hat),
-                                  _read_only(tracker.Sigma_q), dt, supervision))
+                                  _read_only(tracker.Sigma_q), current_dt, supervision))
+            if recheck is not None:
+                protocol_h.append(float(h))
+                protocol_views.append(int(view))
+                protocol_forces.append(float(force))
+                protocol_dwell.append(float(dwell))
+                protocol_apertures.append(np.asarray(rest_aperture, dtype=float).copy())
         return ScanEpisode(source_id, station_id, tuple(tape), h_start, {
             'benchmark': benchmark,
             'source_role': 'train' if source_id in self._split.train_source_ids else 'evaluation',
@@ -882,6 +968,25 @@ class DynamicScanSimulator:
             'rewindow_deg': 45. if benchmark == 'retroactive' and frames > 1 else None,
             'rewindow_step': cutoff if retro_echo_counts is not None and frames > 1 else None,
             'echo_counts_by_rewindow': retro_echo_counts,
+            'recheck_protocol': recheck is not None,
+            'recheck_arm': recheck,
+            'recheck_prefix_frames': RECHECK_PREFIX_FRAMES if recheck is not None else None,
+            'recheck_commit_frame_index': frames - 1 if recheck is not None else None,
+            # For paired tapes, ``acquisition_times_s[i]`` is the timestamp of
+            # frame i and ``frame.dt`` is the interval since the preceding
+            # frame, with the first value denoting startup cadence.  The
+            # fourth-to-fifth acquisition therefore has a 0.72 s transit gap.
+            'recheck_acquisition_times_s': (protocol_times.tolist() if protocol_times is not None else None),
+            'recheck_intervals_s': _RECHECK_INTERVALS_S if recheck is not None else None,
+            'recheck_h_mm': (protocol_h if recheck is not None else None),
+            'recheck_view_indices': (protocol_views if recheck is not None else None),
+            'recheck_force_N': (protocol_forces if recheck is not None else None),
+            'recheck_dwell_s': (protocol_dwell if recheck is not None else None),
+            'recheck_aperture_xyz_mm': (np.asarray(protocol_apertures).tolist()
+                                        if recheck is not None else None),
+            'recheck_route_travel_mm': (
+                float(np.linalg.norm(np.diff(np.asarray(protocol_apertures), axis=0), axis=1).sum())
+                if recheck is not None and len(protocol_apertures) > 1 else None),
             'physics': 'synthetic echo kernel; not measured B-mode',
             'shadow': ('posed population bone mesh where available and optional synthetic fascia patch; '
                        'not patient-specific occlusion'),
