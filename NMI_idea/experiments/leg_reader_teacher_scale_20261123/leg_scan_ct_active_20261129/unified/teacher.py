@@ -1,4 +1,4 @@
-"""Stage 2 teacher training and the single Stage 3 reader feedback cycle."""
+"""Stage 2 teacher training and reader/teacher alternating co-training."""
 from __future__ import annotations
 
 import argparse
@@ -10,16 +10,76 @@ import numpy as np
 import torch
 
 from .capture import development_partitions
-from .policy_analysis import (Direct, FixedReview, digest, evaluate, export_probes, fit_mpc, gate, require_teacher_gate,
-                              save_mpc, write_json)
-from .policy_env import ACTIONS, REPEAT, Budget, SurfaceSource, JUNCTION_FILE, as_numpy
+from .policy_analysis import (Direct, FixedReview, digest, evaluate, export_probes, fit_mpc, gate,
+                              require_teacher_gate, save_mpc, teacher_route_evidence, write_json)
+from .policy_env import ACTIONS, REPEAT, Budget, SurfaceSource, JUNCTION_FILE, action_contract, as_numpy
 from .policy_learning import (Actor, Critic, ExpertPolicy, NeuralPolicy, PublicCritic, Replay, Teacher, checkpoint,
                               fit_teacher_batch, load_models, run_episode)
 from .reader import load_frozen_reader
 
 
+def reader_round(reader):
+    """Return the co-training round encoded by a frozen reader."""
+    manifest = reader.manifest
+    if "round" in manifest:
+        return int(manifest["round"])
+    if manifest.get("stage") == 1:
+        return 0
+    if manifest.get("stage") == 3:
+        return 1
+    raise PermissionError("Reader manifest has no supported co-training round")
+
+
+def reader_release_ready(reader):
+    return bool(reader.manifest.get("release_ready", False))
+
+
+def teacher_round(metadata):
+    return int(metadata.get("round", 1 if metadata.get("stage") == 2 else 2))
+
+
+def validate_round_args(args):
+    round_id = int(args.round)
+    total = int(args.total_rounds)
+    if total not in (1, 2, 3) or not 1 <= round_id <= total:
+        raise ValueError("round must be in 1..total_rounds, with total_rounds in {1,2,3}")
+    if args.final and args.command != "refine":
+        raise ValueError("--final is only valid for teacher refine")
+    if args.final and round_id != total:
+        raise ValueError("Only the last co-training round can be final")
+    return round_id, total
+
+
+def round_seed(seed, *, stage, round_id, total_rounds, final=False, stream=0):
+    """Salt every stochastic teacher/replay stream by its sealed round.
+
+    Stage-only salting is insufficient: round-2, round-3 and final-refine
+    tapes must never silently reuse the same RNG stream when users keep the
+    convenient default base seed.
+    """
+    return (int(seed) + int(stage) * 10_000_000 + int(total_rounds) * 1_000_000
+            + int(round_id) * 10_000 + int(bool(final)) * 5_000 + int(stream))
+
+
 def tasks(task):
     return ("full", "cued") if task == "both" else (task,)
+
+
+def public_junction_probability(env, state):
+    """Estimate junction uncertainty from the already observed public packet."""
+    try:
+        prediction = env.prediction()
+        site = int(state.site)
+        side = as_numpy(prediction.probabilities)[0, site, ..., 1]
+        junction = as_numpy(prediction.junction_probability)[0, site]
+        visible = as_numpy(prediction.visible)[0, site]
+        score = np.asarray(side, dtype=float) * np.asarray(junction, dtype=float)
+        valid = np.asarray(visible, dtype=bool) & np.isfinite(score)
+        return None if not valid.any() else float(np.max(score[valid]))
+    except (AttributeError, IndexError, TypeError, ValueError):
+        # Legacy readers may not expose the junction head.  Entropy/vacancy
+        # remains the public fallback; never inspect private truth here.
+        return None
 
 
 def cohort(source, task, stage, seed, count, *, severe_fraction=0.):
@@ -47,31 +107,83 @@ def transitions(episodes):
 
 def fit(args, *, stage):
     budget = Budget(args.seconds, args.distance_mm)
+    round_id, total_rounds = validate_round_args(args)
+    if stage == 2 and args.gate_mode == "intermediate":
+        args.gate_mode = "warmstart"
+    if stage == 3 and args.final and args.gate_mode == "intermediate":
+        args.gate_mode = "release"
     reader = load_frozen_reader(args.reader, device=args.device, require_gate=True)
-    if reader.manifest.get("stage") != (1 if stage == 2 else 3):
-        raise PermissionError(f"Stage {stage} needs a frozen Stage {1 if stage == 2 else 3} reader")
+    current_reader_round = reader_round(reader)
+    reader_total = reader.manifest.get("total_rounds")
+    if reader_total is not None and int(reader_total) != total_rounds:
+        raise ValueError("Reader total_rounds differs from this teacher run")
+    expected_reader_round = round_id if args.final else round_id - 1
+    if current_reader_round != expected_reader_round:
+        raise PermissionError(
+            f"Round {round_id} expects reader round {expected_reader_round}, got {current_reader_round}"
+        )
+    if args.final and not reader_release_ready(reader):
+        raise PermissionError("Final teacher refinement requires a reader with release_ready=true")
+    if stage == 2 and round_id != 1:
+        raise PermissionError("teacher fit is reserved for co-training round 1")
+    if stage == 3 and round_id < 2 and not args.final:
+        raise PermissionError("teacher refine starts at co-training round 2")
     if stage == 3:
         old_reader = load_frozen_reader(args.previous_reader, device=args.device, require_gate=True)
-        if old_reader.manifest.get("stage") != 1:
-            raise PermissionError("The previous reader must be the Stage 1 release")
-        expected = require_teacher_gate(args.previous / "teacher_gate.json", args.previous / "teacher.pt",
-                                        args.previous / "belief_mpc.pt", old_reader, stage=2)
-        if old_reader.fingerprint == reader.fingerprint or reader.manifest.get("resume_identity") != old_reader.fingerprint:
-            raise ValueError("Stage 3 requires a newly fitted reader resumed from this exact Stage 1 release")
+        previous_reader_round = reader_round(old_reader)
+        expected_previous_round = expected_reader_round - 1
+        if previous_reader_round != expected_previous_round:
+            raise PermissionError(
+                f"Round {round_id} needs previous reader round {expected_previous_round}, "
+                f"got {previous_reader_round}"
+            )
+        previous_teacher_round = round_id if args.final else round_id - 1
+        previous_teacher_stage = 2 if previous_teacher_round == 1 else 3
+        require_teacher_gate(args.previous / "teacher_gate.json", args.previous / "teacher.pt",
+                                        args.previous / "belief_mpc.pt", old_reader,
+                                        stage=previous_teacher_stage,
+                                        expected_round=previous_teacher_round,
+                                        final_release=False,
+                                        expected_total_rounds=total_rounds,
+                                        expected_budget=budget)
+        if old_reader.fingerprint == reader.fingerprint:
+            raise ValueError("A refinement needs a new reader fingerprint")
+        # The frozen reader must name exactly the reader that seeded this
+        # refinement.  Material-IPE readers use the previous bundle
+        # fingerprint; the no-IPE control uses its previous weights digest.
+        resume_identity = reader.manifest.get("resume_identity")
+        previous_weights = digest(Path(args.previous_reader) / "weights.pt")
+        allowed_resume = {old_reader.fingerprint, previous_weights}
+        if resume_identity not in allowed_resume:
+            raise ValueError("Reader refinement resume_identity is not linked to the previous reader")
+        authorization = reader.manifest.get("feedback_authorization", {})
+        if authorization and authorization.get("previous_reader") != old_reader.fingerprint:
+            raise ValueError("Reader feedback_authorization does not name the previous reader")
+        for artifact_name, artifact in (("current", reader), ("previous", old_reader)):
+            manifest_total = artifact.manifest.get("total_rounds")
+            if manifest_total is not None and int(manifest_total) != total_rounds:
+                raise ValueError(f"{artifact_name} reader total_rounds differs from this teacher run")
         feedback = checked_feedback(args.feedback, old_reader, args.previous / "teacher.pt",
                                     task=args.task, new_reader=reader)
         projected, teacher, old = load_models(args.previous / "teacher.pt", old_reader, budget, args.device)
-        if teacher is None or old["stage"] != expected["stage"]:
-            raise ValueError("Missing the paired Stage 2 privileged teacher")
+        if teacher is None or teacher_round(old) != previous_teacher_round:
+            raise ValueError("Missing the paired teacher for this co-training round")
         if old["task"] != "both" and old["task"] != args.task:
-            raise ValueError("Stage 3 tasks must already be covered by Stage 2")
+            raise ValueError("Teacher tasks must cover the requested co-training task")
         projected.train()
         teacher.train()
     args.out.mkdir(parents=True, exist_ok=False)
     source = SurfaceSource()
-    torch.manual_seed(args.seed)
-    rng = np.random.default_rng([args.seed, stage, 1591213])
-    training_seed = args.seed + stage * 1_000_000
+    seed = round_seed(args.seed, stage=stage, round_id=round_id,
+                      total_rounds=total_rounds, final=args.final)
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(round_seed(args.seed, stage=stage, round_id=round_id,
+                                           total_rounds=total_rounds, final=args.final,
+                                           stream=1591213))
+    training_seed = round_seed(args.seed, stage=stage, round_id=round_id,
+                               total_rounds=total_rounds, final=args.final, stream=101)
+    evaluation_seed = round_seed(args.seed, stage=stage, round_id=round_id,
+                                 total_rounds=total_rounds, final=args.final, stream=301)
     train = cohort(source, args.task, "fit", training_seed + 11, args.cases_per_parent, severe_fraction=.35)
     reference_train = cohort(source, args.task, "fit", training_seed + 22, args.mpc_cases_per_parent, severe_fraction=.35)
     dev = cohort(source, args.task, "tune", training_seed + 33, args.tune_per_parent)
@@ -83,7 +195,10 @@ def fit(args, *, stage):
     else:
         if projected.dimensions[:2] != input_sizes(source, reader, train, budget):
             raise ValueError("A Stage 3 reader refit must preserve the policy input schema")
-    mpc = fit_mpc(source, reader, reference_train, budget, seed=args.seed + 1, device=args.device, epochs=args.mpc_epochs)
+    mpc = fit_mpc(source, reader, reference_train, budget,
+                  seed=round_seed(args.seed, stage=stage, round_id=round_id,
+                                  total_rounds=total_rounds, final=args.final, stream=201),
+                  device=args.device, epochs=args.mpc_epochs)
     mpc_path = args.out / "belief_mpc.pt"
     save_mpc(mpc_path, mpc, reader, budget)
     value = Critic(*projected.dimensions).to(args.device)
@@ -108,7 +223,7 @@ def fit(args, *, stage):
         if iteration in saved_steps:
             path = args.out / f"teacher_{iteration:04}.pt"
             checkpoint(path, projected, reader, budget, expert=teacher, stage=stage, iteration=iteration,
-                       seed=args.seed, task=args.task)
+                       seed=seed, task=args.task)
             frozen, _, _ = load_models(path, reader, budget, args.device)
             checkpoints[iteration] = NeuralPolicy(frozen)
         if iteration == args.iterations:
@@ -152,19 +267,32 @@ def fit(args, *, stage):
         if metrics:
             log.update({key: float(np.mean([m[key] for m in metrics])) for key in metrics[0]})
         if (iteration + 1) % args.eval_every == 0 or iteration + 1 == args.iterations:
-            evaluation = evaluate(source, reader, dev, dev_panel, budget, seed=args.seed)
+            evaluation = evaluate(source, reader, dev, dev_panel, budget, seed=evaluation_seed)
             log["evaluation"] = {key: evaluation[key] for key in ("summaries", "comparisons")}
         curve.append(log)
         write_json(args.out / "learning_curves.json", curve)
     if not any(log["transitions"] for log in curve):
         raise ValueError("No physical teacher trajectories were executable")
     teacher_path = args.out / "teacher.pt"
-    metadata = dict(stage=stage, iteration=args.iterations, seed=args.seed, task=args.task,
+    lineage = list(reader.manifest.get("round_lineage", []))
+    lineage.append({
+        "reader_fingerprint": reader.fingerprint,
+        "reader_round": current_reader_round,
+        "teacher_round": round_id,
+        "teacher_gate_sha256": None,
+        "feedback_sha256": None if feedback is None else feedback.get("manifest_sha256"),
+    })
+    metadata = dict(stage=stage, round=round_id, total_rounds=total_rounds,
+                    final=bool(args.final), final_release=False,
+                    reader_round=current_reader_round,
+                    reader_fingerprint=reader.fingerprint, iteration=args.iterations,
+                    seed=seed, task=args.task,
+                    round_lineage=lineage,
                     privilege="training only; deployed teacher is the public projection")
     if stage == 3:
         metadata.update(previous_reader=old_reader.fingerprint, feedback_hash=feedback["manifest_sha256"])
     checkpoint(teacher_path, projected, reader, budget, expert=teacher, **metadata)
-    evaluation = evaluate(source, reader, dev, dev_panel, budget, seed=args.seed)
+    evaluation = evaluate(source, reader, dev, dev_panel, budget, seed=evaluation_seed)
     write_json(args.out / "evaluation.json", evaluation)
     result = gate(evaluation, "teacher")
     if stage == 3:
@@ -174,16 +302,33 @@ def fit(args, *, stage):
         result["fixed_prefix_projection"] = strata
         result["reduced_projection_kl"] = len(strata) == 2 * len(tasks(args.task)) and all(row["reduced"] for row in strata)
         result["passed"] &= result["reduced_projection_kl"]
-    result.update(stage=stage, evaluation_sha256=digest(args.out / "evaluation.json"),
-                  artifacts=dict(teacher=digest(teacher_path), mpc=digest(mpc_path), reader=reader.fingerprint))
+    # A checkpoint may only advertise final_release after the final gate has
+    # actually passed.  Seal the metadata after computing the gate, then bind
+    # the gate hash to the sealed checkpoint digest.
+    if args.final and result["passed"]:
+        artifact = torch.load(teacher_path, map_location="cpu", weights_only=True)
+        artifact["final_release"] = True
+        temporary = teacher_path.with_suffix(".release.tmp")
+        torch.save(artifact, temporary)
+        temporary.replace(teacher_path)
+    result.update(stage=stage, round=round_id, total_rounds=total_rounds,
+                  final_release=bool(args.final and result["passed"]),
+                  gate_mode=args.gate_mode,
+                  reader_fingerprint=reader.fingerprint,
+                  budget=dict(seconds=float(budget.seconds), distance_mm=float(budget.distance_mm)),
+                  execution=action_contract(budget),
+                  comparison_seed=evaluation_seed,
+                  evaluation_sha256=digest(args.out / "evaluation.json"),
+                  artifacts=dict(teacher=digest(teacher_path), mpc=digest(mpc_path),
+                                 reader=reader.fingerprint))
     write_json(args.out / "teacher_gate.json", result)
     probe_panel = [(f"stage{stage}_{step}", "teacher", policy) for step, policy in checkpoints.items()]
     export_probes(args.out / "policy_probes_fit.npz", source, reader, fit_probes, probe_panel, budget)
     export_probes(args.out / "policy_probes.npz", source, reader, probes, probe_panel, budget)
     write_json(args.out / "probe_traces_before.json",
-               evaluate(source, reader, probes, {"teacher": checkpoints[0]}, budget, seed=args.seed))
+               evaluate(source, reader, probes, {"teacher": checkpoints[0]}, budget, seed=evaluation_seed))
     write_json(args.out / "probe_traces_after.json",
-               evaluate(source, reader, probes, {"teacher": actor}, budget, seed=args.seed))
+               evaluate(source, reader, probes, {"teacher": actor}, budget, seed=evaluation_seed))
     print(f"Stage {stage} teacher gate: {result['passed']}; {args.out}", flush=True)
 
 
@@ -255,23 +400,47 @@ def feedback_arrays(rows, graph):
 
 def collect(args):
     budget = Budget(args.seconds, args.distance_mm)
+    round_id, total_rounds = validate_round_args(args)
+    if args.final:
+        raise ValueError("Teacher feedback collection is an intermediate-round operation")
     source = SurfaceSource()
     reader = load_frozen_reader(args.reader, device=args.device, require_gate=True)
+    if reader_round(reader) != round_id - 1:
+        raise PermissionError(f"Feedback round {round_id} needs reader round {round_id - 1}")
     teacher_path = args.previous / "teacher.pt"
-    require_teacher_gate(args.previous / "teacher_gate.json", teacher_path, args.previous / "belief_mpc.pt", reader, stage=2)
+    teacher_meta = torch.load(teacher_path, map_location="cpu", weights_only=True)
+    teacher_stage = int(teacher_meta.get("stage", 2))
+    if teacher_round(teacher_meta) != round_id:
+        raise PermissionError("Feedback teacher and requested round differ")
+    require_teacher_gate(args.previous / "teacher_gate.json", teacher_path, args.previous / "belief_mpc.pt",
+                         reader, stage=teacher_stage, expected_round=round_id, final_release=False,
+                         expected_total_rounds=total_rounds, expected_budget=budget)
     actor, expert, metadata = load_models(teacher_path, reader, budget, args.device)
-    if expert is None or metadata["stage"] != 2:
-        raise ValueError("Stage 3 feedback requires the gated Stage 2 teacher")
+    if expert is None or teacher_round(metadata) != round_id:
+        raise ValueError("Feedback requires the paired privileged teacher")
+    if metadata.get("task") not in ("both", args.task):
+        raise ValueError("Feedback teacher does not cover the requested task")
     actor, expert = NeuralPolicy(actor), ExpertPolicy(expert)
-    cases = cohort(source, args.task, "fit", args.seed + 3200101, args.cases_per_parent, severe_fraction=.5)
-    rng = np.random.default_rng(args.seed)
+    collection_seed = round_seed(args.seed, stage=3, round_id=round_id,
+                                  total_rounds=total_rounds, final=False, stream=3200101)
+    cases = cohort(source, args.task, "fit", collection_seed, args.cases_per_parent,
+                   severe_fraction=args.severe_fraction)
+    rng = np.random.default_rng(round_seed(args.seed, stage=3, round_id=round_id,
+                                           total_rounds=total_rounds, final=False, stream=3200201))
     args.out.mkdir(parents=True, exist_ok=False)
     manifest = dict(stage=3, source="executed_teacher_closed_loop", reader=reader.fingerprint,
+                    round=round_id, total_rounds=total_rounds,
+                    reader_round=reader_round(reader),
                     teacher=digest(teacher_path), teacher_gate=digest(args.previous / "teacher_gate.json"),
-                    artifacts={})
+                    split_manifest_sha256=digest(source.manifest_path),
+                    budget={"seconds": float(args.seconds), "distance_mm": float(args.distance_mm)},
+                    severe_fraction=float(args.severe_fraction), fit_parents=sorted(
+                        development_partitions(source.manifest_path)["fit"]),
+                    artifacts={}, closed_loop={}, physical_joint={})
     for task in tasks(args.task):
         rows = []
         graph = None
+        route_evidence = []
         for i, case in enumerate(case for case in cases if case.task == task):
             env = source.start(case, reader, budget, cue=i % 2 == 0)
             graph = env.sweeper.geometry
@@ -288,7 +457,15 @@ def collect(args):
                 p = p.astype(float)
                 action = int(rng.choice(len(ACTIONS), p=p / p.sum()))
                 is_recovery = (ACTIONS[action].site_mode == "current" and action != REPEAT)
-                hard_prefix = state.entropy > .20 or state.vacancy > .25
+                # Public uncertainty trigger.  The optional field is supplied
+                # by newer policy environments; legacy environments fall back
+                # to entropy/vacancy and remain causally public-only.
+                junction_probability = public_junction_probability(env, state)
+                junction_uncertain = (
+                    junction_probability is not None
+                    and .15 <= float(junction_probability) <= .85
+                )
+                hard_prefix = state.entropy > .20 or state.vacancy > .25 or junction_uncertain
                 if not found_pair and is_recovery and hard_prefix:
                     paired = split_feedback_rows(env, action)
                     if paired:
@@ -299,6 +476,7 @@ def collect(args):
                         found_pair = True
                         continue
                 env.step(action)
+            route_evidence.append(teacher_route_evidence(env))
             # Always retain the actual terminal reader trajectory alongside
             # the matched active/repeat prefix diagnostic when it exists.
             if env.history:
@@ -321,6 +499,31 @@ def collect(args):
         np.savez_compressed(grades, **private)
         manifest["artifacts"][task] = {"public": digest(prefix), "private": digest(grades), "rows": len(rows),
                                         "paired_actions": int((private["feedback_arm"] == "active").sum())}
+        present = [item for item in route_evidence if item["side_adjudicable"] and item["side_present"]]
+        absent = [item for item in route_evidence if item["side_adjudicable"] and not item["side_present"]]
+        physical_joint = {
+            "cases": len(route_evidence),
+            "present_side_cases": len(present),
+            "physical_main_all_six": sum(item["physical_main_all_six"] for item in route_evidence),
+            "physical_clean_side_pair": sum(item["physical_clean_side_pair"] for item in route_evidence),
+            "physical_joint_observable": sum(
+                item["physical_main_all_six"] and item["physical_clean_side_pair"] for item in route_evidence
+            ),
+        }
+        manifest["physical_joint"][task] = physical_joint
+        manifest["closed_loop"][task] = {
+            "started": sum(item["physically_started"] for item in route_evidence),
+            "all_six_main": sum(item["main_all_six"] for item in route_evidence),
+            "strict_joint": sum(item["main_all_six"] and item["side_correct"]
+                                for item in present + absent),
+            "present_side_correct": sum(item["side_correct"] for item in present),
+            "present_side_wrong": sum(item["side_wrong"] for item in present),
+            "absent_side_cases": len(absent),
+            "absent_side_correct_explicit": sum(item["side_outcome"] == "absent_correct_explicit" for item in absent),
+            "absent_side_abstain": sum(item["side_outcome"] == "absent_abstain" for item in absent),
+            "absent_side_wrong": sum(item["side_outcome"] == "absent_wrong" for item in absent),
+            **physical_joint,
+        }
     write_json(args.out / "feedback.json", manifest)
 
 
@@ -329,12 +532,21 @@ def checked_feedback(directory, old_reader, teacher, *, task, new_reader):
     manifest = json.loads(path.read_text(encoding="utf-8"))
     authorization = new_reader.manifest.get("feedback_authorization", {})
     teacher_gate = digest(teacher.with_name("teacher_gate.json"))
+    if "round" in manifest:
+        expected_round = reader_round(new_reader)
+        if int(manifest["round"]) != expected_round:
+            raise PermissionError("Feedback round does not match the refined reader")
+        reader_split = new_reader.manifest.get("split_manifest_sha256")
+        if reader_split and manifest.get("split_manifest_sha256") != reader_split:
+            raise PermissionError("Feedback split manifest differs from the reader lineage")
     if (manifest.get("stage") != 3 or manifest["reader"] != old_reader.fingerprint
             or manifest["teacher"] != digest(teacher) or manifest.get("source") != "executed_teacher_closed_loop"
             or manifest.get("teacher_gate") != teacher_gate
             or authorization.get("teacher_gate_sha256") != teacher_gate
             or authorization.get("feedback_manifest_sha256") != digest(path)
-            or authorization.get("stage1_reader") != old_reader.fingerprint):
+            or authorization.get("stage1_reader", authorization.get("previous_reader")) not in
+            (None, old_reader.fingerprint)
+            or ("round" in authorization and int(authorization["round"]) != int(manifest.get("round", -1)))):
         raise PermissionError("Stage 3 feedback was captured under a different teacher or reader")
     declared = new_reader.manifest.get("extra_sources", [])
     for task_name in tasks(task):
@@ -349,7 +561,7 @@ def checked_feedback(directory, old_reader, teacher, *, task, new_reader):
     return manifest
 
 
-def common(parser, *, out=True):
+def common(parser, *, out=True, rounds=False):
     parser.add_argument("--reader", type=Path, required=True)
     if out:
         parser.add_argument("--out", type=Path, required=True)
@@ -358,6 +570,12 @@ def common(parser, *, out=True):
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--seconds", type=float, default=Budget.seconds)
     parser.add_argument("--distance-mm", type=float, default=Budget.distance_mm)
+    if rounds:
+        parser.add_argument("--round", type=int, default=1)
+        parser.add_argument("--total-rounds", type=int, default=2)
+        parser.add_argument("--final", action="store_true")
+        parser.add_argument("--gate-mode", choices=("warmstart", "intermediate", "release"),
+                            default="intermediate")
 
 
 def main():
@@ -365,7 +583,7 @@ def main():
     commands = cli.add_subparsers(dest="command", required=True)
     for name, stage in (("fit", 2), ("refine", 3)):
         parser = commands.add_parser(name)
-        common(parser)
+        common(parser, rounds=True)
         parser.set_defaults(stage=stage)
         if stage == 3:
             parser.add_argument("--previous", type=Path, required=True)
@@ -381,15 +599,20 @@ def main():
         parser.add_argument("--batch-size", type=int, default=48)
         parser.add_argument("--public-continuation-capacity", type=int, default=750)
     feedback = commands.add_parser("collect")
-    common(feedback)
+    common(feedback, rounds=True)
     feedback.add_argument("--previous", type=Path, required=True)
     feedback.add_argument("--cases-per-parent", type=int, default=8)
+    feedback.add_argument("--severe-fraction", type=float, default=.50)
     args = cli.parse_args()
     if args.seed < 0 or any(getattr(args, key, 1) < 1 for key in
                             ("iterations", "cases_per_parent", "mpc_cases_per_parent", "tune_per_parent",
                              "mpc_epochs", "eval_every", "updates", "batch_size",
                              "public_continuation_capacity")):
         cli.error("Choose nonnegative seed and positive acquisition and update counts")
+    if args.command == "collect" and not 0. <= args.severe_fraction <= 1.:
+        cli.error("severe-fraction must be in [0, 1]")
+    if args.command == "collect" and args.gate_mode == "release":
+        cli.error("Feedback collection uses an intermediate teacher gate")
     if args.command == "collect":
         collect(args)
     else:

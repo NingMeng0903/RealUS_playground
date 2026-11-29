@@ -19,6 +19,14 @@ TASKS = ("full", "cued")
 ARM_NAMES = ("blind", "cue_offered")
 DEVELOPMENT_SPLITS = ("fit", "tune", "calibration", "calibration_stage3", "reader_gate", "stress_dev")
 DEFAULT_SEEDS = dict(zip(DEVELOPMENT_SPLITS, range(826401, 826407), strict=True))
+DEFAULT_SEVERE_FRACTION = {
+    "fit": .30,
+    "tune": .20,
+    "calibration": 0.,
+    "calibration_stage3": 0.,
+    "reader_gate": 0.,
+    "stress_dev": 1.,
+}
 ACTIONS_BY_NAME = {action.name: index for index, action in enumerate(env.ACTIONS)}
 REVIEW_NAMES = (
     "window_minus_14", "window_plus_14", "window_minus_30", "window_plus_30",
@@ -88,14 +96,29 @@ def development_partitions(manifest):
     return parts
 
 
-def capture_cases(geometries, parents, blocks, seed, *, task, severe):
+def capture_cases(geometries, parents, blocks, seed, *, task, severe_fraction=None, severe=None):
     """Cross quiet/shadowed and both structural interventions on each tape."""
-    for parent in parents:
+    if severe_fraction is None:
+        if severe is None:
+            raise ValueError("Provide severe_fraction or the legacy severe flag")
+        severe_fraction = float(bool(severe))
+    elif severe is not None:
+        raise ValueError("Provide only severe_fraction, not both severe and severe_fraction")
+    if not 0. <= severe_fraction <= 1.:
+        raise ValueError("severe_fraction must be in [0, 1]")
+    # Assign severity across whole physical blocks before drawing tapes.
+    # The requested mix is exact up to the nearest indivisible block.
+    block_count = len(parents) * blocks
+    severe_mask = np.zeros(block_count, dtype=bool)
+    severity_rng = np.random.default_rng([seed, 90237])
+    severe_mask[severity_rng.choice(block_count, size=round(block_count * severe_fraction), replace=False)] = True
+    for index, parent in enumerate(parents):
         rng = np.random.default_rng([seed, parent, 74183])
         for block in range(blocks):
             specimen = block % len(geometries[parent])
             shape = int(rng.integers(100, 400))
             tape = int(rng.integers(0, 2**32, dtype=np.uint64))
+            severe = bool(severe_mask[index * blocks + block])
             corridor = (block + parent) % 3
             request = (block + parent // 3) % (3 if task == "full" else 2)
             yield [
@@ -235,6 +258,9 @@ def paired_row(episode, *, diversify):
         review_distance_mm=costs, review_action=review_actions, stage_costs=stages,
         graph_xyz_mm=np.asarray(scene.vessel, np.float32), graph_edge_active=live,
         tape_seed=np.asarray(episode.case.tape, np.uint64),
+        case_specimen=np.asarray(episode.case.specimen, np.int16),
+        case_corridor=np.asarray(episode.case.corridor, np.int8),
+        case_request=np.asarray(episode.case.request, np.int8),
     )
     private["matched_prefix"][...] = branches is not None
     return public, private
@@ -243,14 +269,18 @@ def paired_row(episode, *, diversify):
 def archive_task(geometries, rig, parents, args, task):
     private, public, diagnostics = [], [], []
     reference = geometries[parents[0]][0].edges
-    severe = args.split == "stress_dev"
-    for modes in capture_cases(geometries, parents, args.blocks, args.seed, task=task, severe=severe):
+    severe_fraction = args.severe_fraction
+    for modes in capture_cases(
+            geometries, parents, args.blocks, args.seed, task=task,
+            severe_fraction=severe_fraction):
         case = modes[0]
         source = geometries[case.parent][case.specimen]
         if not np.array_equal(source.edges, reference):
             raise ValueError("CT capture requires consistent original edge addresses")
+        severe = case.severe
+        development_split = "tune" if args.split == "tune" else "train"
         scene = rig.scene(source, case.shape, severe=severe,
-                          development_split="train" if severe else None)
+                          development_split=development_split if severe else None)
         if severe:
             diagnostics.append(scene.stress_info)
         for case in modes:
@@ -274,7 +304,10 @@ def archive_task(geometries, rig, parents, args, task):
     return dict(rows=len(public), public_file=name.name, private_file=result.name,
                 public_sha256=sha256(name), private_sha256=sha256(result),
                 nonempty_paired_review=int(observed["review_eligible"].sum()),
-                cue_handoff_count=int(observed["cue_valid"].sum()), warp_diagnostics=diagnostics)
+                cue_handoff_count=int(observed["cue_valid"].sum()),
+                severe_fraction=float(severe_fraction),
+                severe_cases=int(np.asarray([row["stress"] for row in private]).sum()),
+                warp_diagnostics=diagnostics)
 
 
 def main():
@@ -284,14 +317,23 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, help="Default is fixed per split. Use fresh seeds for Stage 3 reader gates.")
     parser.add_argument("--blocks", type=int, help="Blocks per parent, default 6 for fit and 4 for other splits.")
+    parser.add_argument(
+        "--severe-fraction", type=float,
+        help="Fraction of blocks with held smooth deformation. Defaults are .30 fit, .20 tune, "
+             "0 for calibration/gates, and 1 for stress_dev.",
+    )
     parser.add_argument("--seconds", type=float, default=env.Budget.seconds)
     parser.add_argument("--distance-mm", type=float, default=env.Budget.distance_mm)
     args = parser.parse_args()
     args.seed = DEFAULT_SEEDS[args.split] if args.seed is None else args.seed
     if args.blocks is None:
         args.blocks = 6 if args.split == "fit" else 4
-    if args.blocks < 1 or args.seed < 0:
-        parser.error("Use positive blocks and a nonnegative seed")
+    if args.severe_fraction is None:
+        args.severe_fraction = DEFAULT_SEVERE_FRACTION[args.split]
+    if args.blocks < 1 or args.seed < 0 or not 0. <= args.severe_fraction <= 1.:
+        parser.error("Use positive blocks, a nonnegative seed, and severe_fraction in [0, 1]")
+    if args.split not in ("fit", "tune") and args.severe_fraction != DEFAULT_SEVERE_FRACTION[args.split]:
+        parser.error("Calibration and gate splits use the predefined deformation fractions")
     parts = development_partitions(args.manifest)
     parents = parts[args.split]
     args.budget = env.Budget(args.seconds, args.distance_mm)
@@ -312,6 +354,7 @@ def main():
         "split_manifest_sha256": sha256(args.manifest),
         "ct_archive_sha256": args.geometry_sha256,
         "blocks_per_parent": args.blocks,
+        "severe_fraction": float(args.severe_fraction),
         "seed": args.seed,
         "budget": asdict(args.budget),
         "action_contract": env.action_contract(args.budget),

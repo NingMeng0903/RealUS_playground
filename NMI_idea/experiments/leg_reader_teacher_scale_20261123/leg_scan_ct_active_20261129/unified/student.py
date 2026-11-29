@@ -15,7 +15,7 @@ from .policy_env import Budget, SurfaceSource
 from .policy_learning import (DEFAULT_EXPECTILE, Actor, Critic, NeuralPolicy, Replay, aawr_batch, checkpoint,
                               load_models, run_episode)
 from .reader import load_frozen_reader
-from .teacher import cohort, common
+from .teacher import cohort, common, reader_release_ready, reader_round, teacher_round
 
 
 def training_batch(teacher, online, rng, batch_size):
@@ -38,14 +38,24 @@ def optimize(actor, critics, targets, optimizers, samples, args, *, warm):
 def fit(args):
     budget = Budget(args.seconds, args.distance_mm)
     reader = load_frozen_reader(args.reader, device=args.device, require_gate=True)
-    if reader.manifest.get("stage") != 3:
+    has_round_contract = "round" in reader.manifest or "release_ready" in reader.manifest
+    if has_round_contract:
+        if not reader_release_ready(reader):
+            raise PermissionError("Stage 4 requires a reader that passed the release gate")
+    elif reader.manifest.get("stage") != 3:
         raise PermissionError("Stage 4 requires the final Stage 3 reader")
     teacher_path = args.teacher / "teacher.pt"
     mpc_path = args.teacher / "belief_mpc.pt"
     gate_path = args.teacher / "teacher_gate.json"
-    require_teacher_gate(gate_path, teacher_path, mpc_path, reader, stage=3)
+    release_round = reader_round(reader)
+    require_teacher_gate(gate_path, teacher_path, mpc_path, reader, stage=3,
+                         expected_round=release_round, final_release=True,
+                         expected_total_rounds=reader.manifest.get("total_rounds"),
+                         expected_budget=budget)
     frozen_actor, _, meta = load_models(teacher_path, reader, budget, args.device)
-    if meta["stage"] != 3:
+    if (meta["stage"] != 3
+            or (has_round_contract and teacher_round(meta) != release_round)
+            or (has_round_contract and not meta.get("final_release", False))):
         raise ValueError("Student training requires the Stage 3 projected teacher")
     if not (meta["task"] == "both" or args.task == meta["task"]):
         raise ValueError("A student can only train tasks covered by its frozen teacher")
@@ -75,7 +85,8 @@ def fit(args):
     teacher_hash = digest(teacher_path)
     mpc_hash = digest(mpc_path)
     fit_parents = development_partitions(source.manifest_path)["fit"]
-    pinned = dict(stage=4, task=args.task, teacher_hash=teacher_hash, mpc_hash=mpc_hash,
+    pinned = dict(stage=4, task=args.task, round=release_round,
+                  teacher_hash=teacher_hash, mpc_hash=mpc_hash,
                   teacher_gate=digest(gate_path), seed=args.seed, fit_parents=fit_parents)
     checkpoints = []
     curve = []

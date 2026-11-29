@@ -1,10 +1,13 @@
 """Small numerical regressions for the public reader graph."""
+from dataclasses import fields, replace
 from types import SimpleNamespace
 
 import numpy as np
 import torch
 
-from .reader import FRAMES, PROGRAMS, ROLES, SITES, UnifiedReader, _view_overlap, candidate_evidence
+from .capture import DEFAULT_SEVERE_FRACTION, capture_cases
+from .reader import FRAMES, PROGRAMS, ROLES, SITES, UnifiedReader, _view_overlap, candidate_evidence, prepare_public
+from . import reader_objective
 from .reader_objective import geometry_loss
 
 
@@ -69,3 +72,150 @@ def test_view_overlap_distinguishes_circumferential_and_masks_future():
 def test_message_default_keeps_legacy_explicit_depth():
     assert UnifiedReader().config['message_steps'] == SITES - 1
     assert UnifiedReader(message_steps=2).config['message_steps'] == 2
+
+
+def test_no_ipe_zeros_all_material_channels():
+    layout = (1, SITES, PROGRAMS, FRAMES)
+    echo = np.random.default_rng(739).normal(size=(*layout, 2, 8)).astype(np.float32)
+    frames = np.broadcast_to(np.eye(3, dtype=np.float32), (*layout, 3, 3))
+    public = dict(echo=echo, valid=np.ones(echo.shape[:-1], bool),
+                  response_valid=np.ones((*echo.shape[:-1], 2), bool),
+                  pose=np.zeros((*layout, 3), np.float32), axes=frames,
+                  neutral_xyz=echo[..., :3], neutral_rotation=frames[:, :, 0, 0],
+                  site_center=np.zeros((1, SITES, 3), np.float32),
+                  anchor=echo[:, 0, 0, 0, 0, :3], anchor_neutral=echo[:, 0, 0, 0, 0, :3],
+                  anchor_valid=np.array([True]), cue_address=np.array([[0, 0, 0, 0]]),
+                  cue_role=np.array([0]), query_site=np.array([1]), query_id=np.array([0]))
+    known = prepare_public(public, materials=False)
+    changed = replace(known, **{name: torch.rand_like(getattr(known, name)) for name in (
+        'phase', 'jacobian', 'variance', 'anchor_phase', 'anchor_jacobian',
+        'extrapolation_ramp', 'anchor_extrapolation_ramp',
+    )}, **{name: ~getattr(known, name) for name in (
+        'support', 'anchor_support', 'extrapolated', 'anchor_extrapolated',
+    )})
+    order = np.zeros((1, SITES, PROGRAMS), dtype=np.int64)
+    order[0, :2, 0] = [1, 2]
+    model = UnifiedReader(width=16, materials=False).eval()
+    with torch.inference_mode():
+        base, perturbed = model(known, order), model(changed, order)
+    for field in fields(base):
+        original = getattr(base, field.name)
+        value = getattr(perturbed, field.name)
+        assert (torch.equal(original, value) if torch.is_tensor(original) else original == value), field.name
+
+
+def test_severe_fraction_is_deterministic_and_shared_by_paired_modes():
+    geometries = {17: [object(), object()]}
+    first = list(capture_cases(geometries, [17], 12, 8301, task='full', severe_fraction=.30))
+    second = list(capture_cases(geometries, [17], 12, 8301, task='full', severe_fraction=.30))
+    assert [[case.severe for case in modes] for modes in first] == [
+        [case.severe for case in modes] for modes in second
+    ]
+    assert all(len({case.severe for case in modes}) == 1 for modes in first)
+    assert sum(modes[0].severe for modes in first) == round(12 * .30)
+    assert all(case.severe for modes in capture_cases(
+        geometries, [17], 2, 8301, task='full', severe_fraction=1.
+    ) for case in modes)
+    assert not any(case.severe for modes in capture_cases(
+        geometries, [17], 2, 8301, task='full', severe_fraction=0.
+    ) for case in modes)
+    assert DEFAULT_SEVERE_FRACTION['fit'] == .30
+    assert DEFAULT_SEVERE_FRACTION['tune'] == .20
+
+
+def test_repeat_branch_receives_supervised_gradient_from_training_loss(monkeypatch):
+    """The repeat model call must receive real supervised role gradients.
+
+    Pairwise correction and unrelated graph terms are zeroed in this focused
+    test. The actual supervised implementation still runs for active, before,
+    repeat, and active-review predictions.
+    """
+    rows = 1
+    labels = np.asarray([[[0], [1], [0], [1], [0], [1]]], dtype=np.int64)
+    junction = labels == 1
+    orders = np.zeros((1, SITES, PROGRAMS), dtype=np.int64)
+
+    class FakeData:
+        label = labels
+        topology = np.zeros_like(labels)
+        present = np.ones((1, SITES, 2), dtype=bool)
+        matched_pair = np.ones(1, dtype=bool)
+        feedback_partner = np.full(1, -1, dtype=np.int64)
+        geodesic_samples = [(np.empty((0, 2), dtype=np.int64), np.empty((0, 0), dtype=np.float32))]
+        private = {"near_query_junction": junction}
+        order = {
+            "before_order": orders.copy(),
+            "repeat_order": orders.copy(),
+            "active_order": orders.copy(),
+            "review_order_repeat": orders.copy(),
+            "review_order_active": orders.copy(),
+        }
+
+        def prepare(self, materials):
+            return self
+
+        def subset(self, ids):
+            return self
+
+        def to(self, device):
+            return self
+
+    def prediction(logits):
+        visible = torch.ones((1, SITES, rows), dtype=torch.bool)
+        hypotheses = torch.full((1, SITES, 2, 2), .5)
+        return SimpleNamespace(
+            role_logits=logits,
+            probabilities=logits.softmax(-1),
+            visible=visible,
+            hypothesis_probability=hypotheses,
+            request=torch.ones((1, SITES, 2), dtype=torch.bool),
+            observed=torch.ones((1, SITES), dtype=torch.bool),
+            task=torch.tensor([False]),
+            presence_alpha=torch.ones((1, SITES, 2, 2)),
+            junction_probability=torch.full((1, SITES, rows), .5),
+        )
+
+    class FakeModel:
+        config = {"materials": False}
+
+        def __init__(self):
+            self.calls = 0
+            self.repeat_logits = None
+
+        def __call__(self, prepared, order, **kwargs):
+            call = self.calls
+            self.calls += 1
+            if call == 2:
+                logits = torch.zeros((1, SITES, rows, len(ROLES)))
+                for site, role in enumerate(labels[0, :, 0]):
+                    logits[0, site, 0, 1 - int(role)] = 5.
+                logits.requires_grad_()
+                self.repeat_logits = logits
+            else:
+                logits = torch.zeros((1, SITES, rows, len(ROLES)))
+                for site, role in enumerate(labels[0, :, 0]):
+                    logits[0, site, 0, int(role)] = 3.
+                logits.requires_grad_()
+            return prediction(logits)
+
+    def zero_term(prediction, *args, **kwargs):
+        return prediction.role_logits.sum() * 0.
+
+    monkeypatch.setattr(reader_objective, "transport_loss", zero_term)
+    monkeypatch.setattr(reader_objective, "geometry_loss", zero_term)
+    monkeypatch.setattr(reader_objective, "cross_case_loss", zero_term)
+    monkeypatch.setattr(reader_objective, "paired_loss", zero_term)
+    model = FakeModel()
+    loss, _ = reader_objective.training_loss(
+        model, FakeData(), np.asarray([0]), "cpu", torch.ones(1, dtype=torch.bool),
+        (.98, .16, .80, .52, .83),
+    )
+    loss.backward()
+    assert model.calls == 4
+    assert torch.isfinite(loss)
+    assert model.repeat_logits is not None and model.repeat_logits.grad is not None
+    assert torch.isfinite(model.repeat_logits.grad).all()
+    sites = torch.arange(SITES)
+    true_roles = torch.as_tensor(labels[0, :, 0])
+    true_grad = model.repeat_logits.grad[0, sites, 0, true_roles]
+    assert torch.all(true_grad < 0), true_grad

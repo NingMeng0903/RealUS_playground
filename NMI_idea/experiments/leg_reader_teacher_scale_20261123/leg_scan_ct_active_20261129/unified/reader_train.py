@@ -11,29 +11,29 @@ import tempfile
 import numpy as np
 import torch
 
-from .reader import ACTIONS, DEFAULT_CORRELATION, FORMAT, UnifiedReader, digest, load_frozen_reader
+from .reader import (
+    ACTIONS, DEFAULT_CORRELATION, FORMAT, FrozenReader, UnifiedReader, digest, load_frozen_reader,
+    reader_config_from_weights,
+)
 from .reader_data import ReaderData, examples_for_geometry
 from .reader_eval import (
-    COVERAGE_FLOOR, RISK_CEILING, assess_stratum, batches, calibration_temperature,
-    collect, cue_assignment, dispatched, fit_stratum, interval, old_audit, paired, passes_stratum,
+    COVERAGE_FLOOR, assess_stratum, batches, calibration_temperature,
+    collect, cue_assignment, dispatched, fit_stratum, interval, old_audit, paired,
     select_tune_checkpoint, tune_endpoint_metrics,
 )
 from .reader_objective import LOSS_WEIGHTS, training_loss
 from .reader_panel import export_panel, make_panel, readout_scores
+from .reader_rounds import (
+    CELLS, DEFAULT_ROUNDS, GATE_MODES, MATERIAL_RELEASE_CELLS, MATERIAL_RELEASE_CONDITIONS,
+    TASKS, RoundPlan, check_bundle_round, material_criteria, positive_pair, reader_cell_criteria,
+)
 
-TASKS = ('full', 'cued')
-# Pre-registered material-IPE release cells.  ``0`` is blind and ``1`` is an
-# acquired cue.  Both held-deformation conditions are required in full blind,
-# full cue, and local blind; both local cells are reported, with local cue as
-# the diagnostic-only cell.
-MATERIAL_RELEASE_CELLS = frozenset(('full:0', 'full:1', 'cued:0'))
-MATERIAL_RELEASE_CONDITIONS = frozenset(('held_deformation', 'held_deformation_with_structural_drop'))
 HERE = Path(__file__).resolve().parents[1]
-CORRELATION_GRID = (
-    (.98, .16, .80, .52, .83),
-    DEFAULT_CORRELATION,
-    (1., .43, .94, .74, .95),
-    (1., .62, .97, .87, .98),
+CORRELATION_GRID = (DEFAULT_CORRELATION,) + tuple(
+    (advance, repeat, window, trace, tilt)
+    for advance, window, trace, tilt in ((.98, .80, .52, .83), (1., .88, .62, .90),
+                                           (1., .94, .74, .95), (1., .97, .87, .98))
+    for repeat in (.12, .22, .35, .50)
 )
 
 
@@ -77,72 +77,122 @@ def check_capture(args, task, public, private, partition):
     return planned[partition], int(spec['rows'])
 
 
-def data_list(args, qualifier, *, partition=None, optional=False, feedback=None):
-    paths = []
-    for task in TASKS:
-        public = getattr(args, f'{task}_{qualifier}', None)
-        private = getattr(args, f'{task}_{qualifier}_private', None)
-        if public is not None:
-            private = private or public.with_name(public.stem + '_private.npz')
-            if partition is not None:
-                expected, rows = check_capture(args, task, public, private, partition)
-            else:
-                if feedback is None:
-                    raise PermissionError('Dynamic reader feedback requires Stage 2 authorization')
-                base, manifest = feedback
-                spec = manifest['artifacts'][task]
-                if (public.resolve() != base / f'{task}.npz'
-                        or private.resolve() != base / f'{task}_private.npz'
-                        or digest(public) != spec['public'] or digest(private) != spec['private']):
-                    raise PermissionError(f'{task} weights would use unverified Stage 3 feedback')
-                expected, rows = None, int(spec['rows'])
-            paths.append((task, public, private, expected, rows))
-        elif private is not None:
-            raise ValueError(f'{task} {qualifier} needs the matching public archive')
-        elif not optional:
-            raise ValueError(f'Missing independent {task} {qualifier} public archive')
+def round_plan(args, report=None):
+    if report is None:
+        plan = RoundPlan(0 if args.round is None else args.round,
+                         DEFAULT_ROUNDS if args.total_rounds is None else args.total_rounds)
+    else:
+        plan = RoundPlan.sealed(report)
+        if ((args.round is not None and args.round != plan.index)
+                or (args.total_rounds is not None and args.total_rounds != plan.total)):
+            raise PermissionError('The command must use the sealed reader round')
+    if args.final_round and not plan.final:
+        raise ValueError('--final-round requires --round to equal --rounds')
+    if args.gate_mode and args.gate_mode != plan.mode:
+        raise ValueError(f'Round {plan.index}/{plan.total} requires the {plan.mode} gate')
+    return plan
+
+
+def data_list(args, qualifier, *, partition):
     sources = []
-    for task, public, private, expected, rows in paths:
+    for task in TASKS:
+        public = getattr(args, f'{task}_{qualifier}')
+        private = getattr(args, f'{task}_{qualifier}_private') or public.with_name(public.stem + '_private.npz')
+        expected, rows = check_capture(args, task, public, private, partition)
         data = ReaderData.load(public, task, private, active=args.active)
-        if len(data.episode_ids) != rows or (expected is not None and np.unique(data.parents).tolist() != expected):
+        if len(data.episode_ids) != rows or np.unique(data.parents).tolist() != expected:
             raise PermissionError(f'{task} contents disagree with the sealed reader manifest')
-        if qualifier == 'extra' and int((data.feedback_partner >= 0).sum()) != feedback[1]['artifacts'][task]['paired_actions']:
-            raise PermissionError(f'{task} dynamic feedback pair count differs from the executed ledger')
+        if ((partition == 'stress_dev' and not data.stress.all())
+                or (partition in ('calibration', 'calibration_stage3', 'reader_gate') and data.stress.any())):
+            raise PermissionError(f'{partition} archive disagrees with the prescribed deformation grade')
         sources.append(data)
     return sources
 
 
-def authorize_feedback(args):
-    if not (args.teacher_gate and args.feedback_manifest and args.resume):
-        raise PermissionError('Stage 3 needs the passing Stage 2 gate, its feedback manifest and Stage 1 weights')
-    resume = args.resume if args.resume.is_dir() else args.resume.parent
-    reference = args.stage1_reader or resume
+def checked_round_teacher(path, previous_reader, plan):
+    from .policy_analysis import require_teacher_gate
+
+    folder = path.parent
+    report = require_teacher_gate(path, folder / 'teacher.pt', folder / 'belief_mpc.pt',
+                                  previous_reader, stage=2 if plan.index == 1 else 3,
+                                  expected_round=plan.index, final_release=False, expected_total_rounds=plan.total)
+    if (report.get('round') != plan.index or report.get('final_release') is not False
+            or report.get('reader_fingerprint') != previous_reader.fingerprint):
+        raise PermissionError(f'Expected the passing collection teacher for reader round {plan.index}')
+    return report
+
+
+def authorize_feedback(args, plan, resume, reference):
+    if not (args.teacher_gate and args.feedback_manifest and resume and reference):
+        raise PermissionError('Co-training needs the previous reader, passing teacher gate, and feedback manifest')
     base = load_frozen_reader(reference, device='cpu')
-    if base.manifest['stage'] != 1:
-        raise PermissionError('Stage 3 needs the originally frozen Stage 1 reader')
+    RoundPlan(plan.index - 1, plan.total).check(base.manifest, 'Previous frozen reader')
     if args.materials == 'on' and resume.resolve() != reference.resolve():
-        raise PermissionError('Stage 3 primary weights must start from the exact Stage 1 reader')
-    teacher_directory = args.teacher_gate.parent
-    authorization = json_read(args.teacher_gate)
-    teacher_identity = {
-        'teacher': digest(teacher_directory / 'teacher.pt'),
-        'mpc': digest(teacher_directory / 'belief_mpc.pt'),
-        'reader': base.fingerprint,
-    }
+        raise PermissionError('IPE weights must start from the exact previous frozen reader')
+    teacher = checked_round_teacher(args.teacher_gate, base, plan)
     feedback = json_read(args.feedback_manifest)
-    if (authorization.get('stage') != 2 or not authorization.get('passed')
-            or authorization.get('artifacts') != teacher_identity
-            or feedback.get('stage') != 3 or feedback.get('source') != 'executed_teacher_closed_loop'
-            or feedback.get('reader') != base.fingerprint or feedback.get('teacher') != teacher_identity['teacher']
-            or feedback.get('teacher_gate') != digest(args.teacher_gate)
+    gate_hash, feedback_hash = digest(args.teacher_gate), digest(args.feedback_manifest)
+    if (feedback.get('stage') != 3 or feedback.get('round') != plan.index or feedback.get('total_rounds') != plan.total
+            or feedback.get('source') != 'executed_teacher_closed_loop'
+            or feedback.get('split_manifest_sha256') != digest(args.split_manifest)
+            or feedback.get('budget') != teacher['budget']
+            or feedback.get('reader') != base.fingerprint or feedback.get('teacher') != teacher['artifacts']['teacher']
+            or feedback.get('teacher_gate') != gate_hash
             or set(feedback.get('artifacts', {})) != set(TASKS)):
-        raise PermissionError('Stage 3 feedback must link the passed teacher, its MPC and the frozen Stage 1 reader')
-    return (args.feedback_manifest.parent.resolve(), feedback), {
-        'teacher_gate_sha256': digest(args.teacher_gate),
-        'feedback_manifest_sha256': digest(args.feedback_manifest),
-        'stage1_reader': base.fingerprint,
-        'stage1_gate_sha256': base.manifest['sha256']['gate.json'],
+        raise PermissionError('Feedback must link the approved cohort, its passing teacher and the previous reader')
+    authorization = {
+        'teacher_gate_sha256': gate_hash,
+        'feedback_manifest_sha256': feedback_hash,
+        'previous_reader': base.fingerprint,
+        'previous_gate_sha256': base.manifest['sha256']['gate.json'],
     }
+    lineage = base.manifest['round_lineage'] + [
+        dict(round=plan.index, reader_fingerprint=base.fingerprint,
+             reader_gate_sha256=authorization['previous_gate_sha256'],
+             teacher_gate_sha256=gate_hash, feedback_sha256=feedback_hash)
+    ]
+    return authorization, lineage
+
+
+def feedback_sources(args, lineage):
+    known = {entry['feedback_sha256']: entry for entry in lineage}
+    manifest_path = args.feedback_manifest.resolve()
+    used = {}
+    sources = []
+    for task in TASKS:
+        archives = getattr(args, f'{task}_extra')
+        private_paths = getattr(args, f'{task}_extra_private')
+        if not archives or (private_paths is not None and len(private_paths) != len(archives)):
+            raise ValueError(f'Supply validated {task} feedback with one private file per public file')
+        if private_paths is None:
+            private_paths = [path.with_name(path.stem + '_private.npz') for path in archives]
+        for public, private in zip(archives, private_paths, strict=True):
+            public, private = public.resolve(), private.resolve()
+            path = manifest_path if public.parent == manifest_path.parent else public.parent / 'feedback.json'
+            manifest_hash = digest(path)
+            entry = known.get(manifest_hash)
+            manifest = json_read(path)
+            if (entry is None or manifest.get('round') != entry['round']
+                    or manifest.get('reader') != entry['reader_fingerprint']
+                    or manifest.get('teacher_gate') != entry['teacher_gate_sha256']):
+                raise PermissionError(f'{task} feedback does not belong to the approved round lineage')
+            spec = manifest['artifacts'][task]
+            if (public != path.parent / f'{task}.npz' or private != path.parent / f'{task}_private.npz'
+                    or digest(public) != spec['public'] or digest(private) != spec['private']):
+                raise PermissionError(f'{task} feedback archive changed since collection')
+            data = ReaderData.load(public, task, private, active=args.active)
+            pairs = int((data.feedback_partner >= 0).sum())
+            if len(data.episode_ids) != spec['rows'] or pairs == 0 or pairs != spec['paired_actions']:
+                raise PermissionError(f'{task} feedback does not contain the sealed, executed recovery pairs')
+            if task in used.setdefault(manifest_hash, set()):
+                raise PermissionError('Each feedback archive can enter the training pool once')
+            used[manifest_hash].add(task)
+            sources.append(data)
+    if digest(manifest_path) not in used:
+        raise PermissionError('Both tasks must use feedback from the current co-training round')
+    if any(selected != set(TASKS) for selected in used.values()):
+        raise PermissionError('IPE comparisons require whole two-task feedback rounds')
+    return sources
 
 
 def check_parents(a, b, names):
@@ -161,17 +211,34 @@ def by_task(sources, task):
     return next(source for source in sources if source.task == task)
 
 
+def proximal_chart_coverage(sources):
+    data = by_task(sources, 'full')
+    prepared = data.prepare(True)
+    eligible = prepared.valid.numpy()[:, 0] & (data.order['active_order'][:, 0, :, None, None] > 0)
+    acquired_anchors = prepared.anchor_valid.numpy() & cue_assignment(data)
+
+    def support_summary(mask, support):
+        total, supported = int(mask.sum()), int((mask & support).sum())
+        return dict(eligible=total, supported=supported, fraction=supported / total if total else None)
+
+    return {
+        'st0': support_summary(eligible, prepared.support.numpy()[:, 0]),
+        'anchor': support_summary(acquired_anchors, prepared.anchor_support.numpy()),
+    }
+
+
 def checkpoint_load(path, device):
     value = torch.load(path, map_location=device, weights_only=True)
     if value.get('format') != FORMAT:
         raise ValueError('Wrong reader checkpoint format')
-    model = UnifiedReader(**value['config']).to(device)
+    model = UnifiedReader(**reader_config_from_weights(value)).to(device)
     model.load_state_dict(value['state_dict'])
     return model, value
 
 
-def checkpoint_save(path, model, epoch, stage):
-    torch.save(dict(format=FORMAT, config=model.config, state_dict=model.state_dict(), epoch=epoch, stage=stage), path)
+def checkpoint_save(path, model, epoch, plan):
+    torch.save(dict(format=FORMAT, config=model.config, state_dict=model.state_dict(),
+                    epoch=epoch, **plan.identity()), path)
 
 
 @torch.inference_mode()
@@ -212,26 +279,33 @@ def tune_epoch(model, sources, batch, device):
 
 
 def fit(args):
-    supplied_extra = any(getattr(args, f'{task}_extra') for task in TASKS)
-    if bool(args.resume) != supplied_extra:
-        raise ValueError('Stage 3 requires both a Stage 1 resume artifact and realized feedback archives')
-    feedback, feedback_authorization = authorize_feedback(args) if supplied_extra else (None, None)
+    plan = round_plan(args)
+    resume = args.resume if args.resume is None or args.resume.is_dir() else args.resume.parent
+    previous_reader_path = args.previous_reader or (resume if args.materials == 'on' else None)
+    args.lr = (.0004 if plan.index else .001) if args.lr is None else args.lr
+    args.epochs = (12 if plan.index else 24) if args.epochs is None else args.epochs
+    feedback_authorization, lineage = None, []
+    extras = []
+    if plan.index:
+        feedback_authorization, lineage = authorize_feedback(args, plan, resume, previous_reader_path)
+        extras = feedback_sources(args, lineage)
+    elif any((resume, args.previous_reader, args.feedback_manifest, args.teacher_gate, args.full_extra,
+              args.cued_extra, args.full_extra_private, args.cued_extra_private)):
+        raise ValueError('Reader warm-start fits only the scripted fitting archive')
     primary = data_list(args, 'train', partition='fit')
     tuning = data_list(args, 'tune', partition='tune')
-    extras = data_list(args, 'extra', optional=True, feedback=feedback)
     base_sources, tune_sources, extra_sources = provenance(primary), provenance(tuning), provenance(extras)
     check_parents(base_sources + extra_sources, tune_sources, ('training', 'tuning'))
-    if extras and any(source['matched_feedback_pairs'] == 0 for source in extra_sources):
-        raise ValueError('Every Stage 3 feedback archive needs a realized equal-duration active/repeat pair')
-    if extras and {source.task for source in extras} != set(TASKS):
-        raise ValueError('Stage 3 needs realized feedback from both tasks')
     if extras:
         allowed = {parent for source in base_sources for parent in source['parents']}
         if any(not set(source['parents']) <= allowed for source in extra_sources):
-            raise ValueError('Stage 3 feedback parents must belong to the Stage 1 fitting population')
-        base_ids = {int(x) for source in primary for x in source.episode_ids}
-        if any(base_ids.intersection(map(int, source.episode_ids)) for source in extras):
-            raise ValueError('Stage 3 feedback should contain fresh episodes')
+            raise PermissionError('Co-training feedback must stay inside the Stage 1 fitting families')
+        used_ids = {int(x) for source in primary for x in source.episode_ids}
+        for source in extras:
+            episode_ids = set(map(int, source.episode_ids))
+            if used_ids & episode_ids:
+                raise PermissionError('Feedback episodes overlap the training pool')
+            used_ids.update(episode_ids)
 
     if (args.epochs < 1 or args.batch < 1 or args.panel_cases < 2 or args.panel_rows < 2
             or args.geometry_rows < 2 or args.lr <= 0. or not 0. <= args.cue_end <= args.cue_start <= 1.):
@@ -242,26 +316,29 @@ def fit(args):
         torch.set_num_threads(args.cpu_threads)
     out = args.out
     init_hash = None
-    stage = 1
-    if args.resume:
-        artifact = args.resume if args.resume.is_dir() else args.resume.parent
+    if resume:
+        previous_plan = RoundPlan(plan.index - 1, plan.total)
+        model, value = checkpoint_load(resume / 'weights.pt', args.device)
+        previous_plan.check(value, 'Previous weights')
+        previous_fit = json_read(resume / 'fit.json')
+        previous_plan.check(previous_fit, 'Previous fit')
+        if model.config['materials'] != (args.materials == 'on'):
+            raise PermissionError('Each arm must continue from its matching reader configuration')
         if args.materials == 'on':
-            previous = load_frozen_reader(artifact, device=args.device)
-            model, value = checkpoint_load(artifact / 'weights.pt', args.device)
-            init_hash = previous.fingerprint
-            previous_fit = json_read(artifact / 'fit.json')
+            init_hash = feedback_authorization['previous_reader']
         else:
-            # A preregistered no-IPE control is expected to lack the material gate.
-            model, value = checkpoint_load(artifact / 'weights.pt', args.device)
-            previous_fit = json_read(artifact / 'fit.json')
-            init_hash = digest(artifact / 'weights.pt')
-        if value['stage'] != 1 or model.config['materials'] != (args.materials == 'on'):
-            raise ValueError('Only one Stage 3 update from the matching Stage 1 configuration is supported')
+            previous_gate = json_read(previous_reader_path / 'gate.json')
+            init_hash = digest(resume / 'weights.pt')
+            if (init_hash != previous_gate['ablation_weights_sha256']
+                    or digest(resume / 'fit.json') != previous_gate['ablation_fit_sha256']):
+                raise PermissionError('The no-IPE arm must resume the exact previously gated control')
+
         def records(entries):
             return {(x['task'], x['public_sha256'], x['private_sha256']) for x in entries}
-        if records(previous_fit['train_sources']) != records(base_sources):
-            raise ValueError('Stage 3 must retain the same base training bank')
-        stage = 3
+        if (records(previous_fit['train_sources']) != records(base_sources)
+                or records(previous_fit['tune_sources']) != records(tune_sources)
+                or previous_fit['recipe']['active'] != args.active):
+            raise PermissionError('Co-training must retain the original fitting and checkpoint-selection banks')
     else:
         model = UnifiedReader(width=args.width, materials=args.materials == 'on').to(args.device)
     out.mkdir(exist_ok=False, parents=True)
@@ -306,7 +383,7 @@ def fit(args):
             loss = {key: float(np.mean([case[key] for case in logged])) for key in logged[0]}
             loss['cue_probability'] = float(cue_probability)
         checkpoint = out / 'epochs' / f'reader_epoch_{epoch:04d}.pt'
-        checkpoint_save(checkpoint, model, epoch, stage)
+        checkpoint_save(checkpoint, model, epoch, plan)
         train_projection = export_panel(model, train_panel, epoch, 'fit', checkpoint, out / 'panels',
                                         DEFAULT_CORRELATION, args.batch, args.device)
         tune_projection = export_panel(model, calibration_fit_panel, epoch, 'tune', checkpoint, out / 'panels',
@@ -317,7 +394,7 @@ def fit(args):
         history = dict(epoch=epoch, train=loss, tune=evaluation, latent=latent, checkpoint_sha256=digest(checkpoint))
         histories.append(history)
         json_write(out / 'learning_curves.json', histories)
-        print(f'Reader stage {stage} epoch {epoch:03d} tune NLL {objective:.4f}', flush=True)
+        print(f'Reader round {plan.index}/{plan.total} epoch {epoch:03d} tune NLL {objective:.4f}', flush=True)
     # Epoch zero is an initialization diagnostic, not a candidate checkpoint.
     # All selection inputs below are tune-only endpoint reports; calibration,
     # stress, and held reader-gate archives are not read until later stages.
@@ -343,7 +420,9 @@ def fit(args):
     }
     json_write(out / 'learning_curves.json', histories)
     fit_info = dict(
-        format=FORMAT, stage=stage, config=model.config, recipe=recipe, resume_identity=init_hash,
+        format=FORMAT, **plan.identity(), config=model.config, recipe=recipe, resume_identity=init_hash,
+        round_lineage=lineage, release_ready=False, selected_latent=histories[winner_epoch]['latent'],
+        proximal_chart=proximal_chart_coverage(primary) if model_materials else None,
         split_manifest_sha256=digest(args.split_manifest), feedback_authorization=feedback_authorization,
         train_sources=base_sources, tune_sources=tune_sources, extra_sources=extra_sources,
         weights_sha256=digest(out / 'weights.pt'), best_epoch=winner_epoch,
@@ -357,16 +436,17 @@ def calibrate(args):
     if (args.out / 'calibration.json').exists():
         raise FileExistsError('Reader already has a sealed calibration in this run')
     info = json_read(args.out / 'fit.json')
+    plan = round_plan(args, info)
     if args.active != info['recipe']['active']:
         raise ValueError('Calibration active schedule differs from the sealed training protocol')
-    model, _ = checkpoint_load(args.out / 'weights.pt', args.device)
+    model, checkpoint = checkpoint_load(args.out / 'weights.pt', args.device)
+    plan.check(checkpoint, 'Calibration weights')
     weight_hash = digest(args.out / 'weights.pt')
     if info['weights_sha256'] != weight_hash:
         raise ValueError('Reader checkpoint changed since fit')
     if info['split_manifest_sha256'] != digest(args.split_manifest):
-        raise ValueError('Calibration must retain the Stage 1/3 parent allocation')
-    phase = 'calibration_stage3' if info['stage'] == 3 else 'calibration'
-    sources = data_list(args, 'public', partition=phase)
+        raise ValueError('Calibration must retain the approved parent allocation')
+    sources = data_list(args, 'public', partition=plan.calibration_partition)
     domains = provenance(sources)
     for keys in ('train_sources', 'tune_sources', 'extra_sources'):
         check_parents(info[keys], domains, (keys, 'calibration'))
@@ -380,12 +460,13 @@ def calibrate(args):
         # Only explicitly unoffered cases tune the blind rule.  Offered cues
         # must be acquired to tune the cued rule; offered-but-missing cases
         # remain in later gate denominators but are not reclassified as blind.
-        strata[f'{task}:0'] = fit_stratum(off, data, ~offered)
-        strata[f'{task}:1'] = fit_stratum(on, data, offered & on['cue_used'])
+        strata[f'{task}:0'] = fit_stratum(off, data, ~offered, risk_ceiling=plan.risk_ceiling)
+        strata[f'{task}:1'] = fit_stratum(on, data, offered & on['cue_used'], risk_ceiling=plan.risk_ceiling)
     result = dict(
-        format=FORMAT, stage=info['stage'], weights_sha256=weight_hash, fit_sha256=digest(args.out / 'fit.json'),
+        format=FORMAT, **plan.identity(), weights_sha256=weight_hash, fit_sha256=digest(args.out / 'fit.json'),
+        partition=plan.calibration_partition, usage=plan.calibration_use,
         sources=domains, correlation=correlation, correlation_fit=grid, strata=strata,
-        coverage_floor=COVERAGE_FLOOR, risk_ceiling=RISK_CEILING,
+        coverage_floor=COVERAGE_FLOOR, risk_ceiling=plan.risk_ceiling,
     )
     json_write(args.out / 'calibration.json', result)
 
@@ -398,8 +479,9 @@ def validate_control(primary, baseline):
     if config(primary) != config(baseline) or primary['recipe'] != baseline['recipe']:
         raise ValueError('IPE/control recipe differs beyond material inputs')
     if (primary['split_manifest_sha256'] != baseline['split_manifest_sha256']
-            or primary['feedback_authorization'] != baseline['feedback_authorization']):
-        raise ValueError('IPE/control parent allocation or Stage 3 authorization differs')
+            or primary['feedback_authorization'] != baseline['feedback_authorization']
+            or primary.get('round_lineage') != baseline.get('round_lineage')):
+        raise ValueError('IPE/control parent allocation or co-training authorization differs')
     for group in ('train_sources', 'tune_sources', 'extra_sources'):
         for a, b in zip(primary[group], baseline[group], strict=True):
             if any(a[key] != b[key] for key in ('task', 'public_sha256', 'private_sha256')):
@@ -487,20 +569,40 @@ def gate_identity(nominal, stress):
                        for value in np.unique(values)]
                 for kind, values in kinds.items()
             }
+    for kind in ('episode', 'tape'):
+        nominal_ids = {value for task in TASKS for value in state[f'nominal:{task}'][kind]}
+        stress_ids = {value for task in TASKS for value in state[f'stress:{task}'][kind]}
+        if nominal_ids & stress_ids:
+            raise PermissionError(f'Nominal and strong deformation archives share {kind} identities')
     return state
 
 
-def verify_fresh_gate(path, expected_sha256, current):
-    if path is None or digest(path) != expected_sha256:
-        raise PermissionError('Stage 3 needs the original Stage 1 reader gate for freshness verification')
-    prior = json_read(path)
-    if prior.get('stage') != 1 or not prior.get('passed') or set(prior['sample_identity']) != set(current):
-        raise PermissionError('Reader gate freshness needs the original passed paired strata')
-    for kind in ('episode', 'tape'):
-        previous = {sample for stratum in prior['sample_identity'].values() for sample in stratum[kind]}
-        present = {sample for stratum in current.values() for sample in stratum[kind]}
-        if previous & present:
-            raise PermissionError(f'Stage 3 reused {kind} identities from the Stage 1 gate')
+def verify_fresh_gates(paths, lineage, current, plan):
+    if len(paths) != plan.index or len(lineage) != plan.index:
+        raise PermissionError('Supply all previous frozen reader gates in chronological order')
+    required = {f'{group}:{task}' for group in ('nominal', 'stress') for task in TASKS}
+    seen = {'episode': set(), 'tape': set()}
+    for index, path in enumerate(paths):
+        if digest(path) != lineage[index]['reader_gate_sha256']:
+            raise PermissionError(f'Prior reader gate {index} does not match the sealed lineage')
+        report = json_read(path)
+        RoundPlan(index, plan.total).check(report, 'Prior reader gate')
+        if not report.get('passed'):
+            raise PermissionError(f'Previous reader round {index} has no passing gate')
+        verify_gate_samples(report['sample_identity'], seen, required)
+    verify_gate_samples(current, seen, required)
+
+
+def verify_gate_samples(identity, seen, required):
+    if not required <= identity.keys():
+        raise PermissionError('Gate freshness requires the paired nominal and stress strata')
+    for kind in seen:
+        if any(not stratum.get(kind) for stratum in identity.values()):
+            raise PermissionError(f'Gate has no sealed {kind} identities for at least one stratum')
+        samples = {sample for stratum in identity.values() for sample in stratum[kind]}
+        if seen[kind] & samples:
+            raise PermissionError(f'Gate reused {kind} identities from a previous round')
+        seen[kind].update(samples)
 
 
 def old_ledger(data, outputs, selected, cue):
@@ -555,23 +657,111 @@ def improvement_from_previous(data, current, previous_model, previous_correlatio
         + prior_repeat.astype(np.int8)
     ) * included
     bound = interval(edit, included, data.parents[selected])
-    return dict(rows=int(included.sum()), excess_net=int(edit.sum()), paired_parent_ci95=bound,
-                passed=bound is not None and bound[0] > 0.)
+    net = int(edit.sum())
+    return dict(rows=int(included.sum()), excess_net=net, paired_parent_ci95=bound,
+                passed=net > 0 and bound is not None and bound[0] > 0.)
+
+
+def sealed_calibration(info, calibration, plan, weights_hash, fit_hash):
+    plan.check(calibration, 'Calibration')
+    if (info['weights_sha256'] != weights_hash or calibration['weights_sha256'] != weights_hash
+            or calibration['fit_sha256'] != fit_hash or calibration['partition'] != plan.calibration_partition
+            or calibration['usage'] != plan.calibration_use or calibration['risk_ceiling'] != plan.risk_ceiling):
+        raise PermissionError('Calibration is bound to different weights, parent use, or gate thresholds')
+
+
+def teacher_gate_cases(data):
+    """Recover the exact nominal gate cases and keep simulator descriptors offline."""
+    from .capture import row_id
+    from .policy_env import Case
+
+    private = data.private
+    offered = cue_assignment(data)
+    pairs = {}
+    for row, parent in enumerate(data.parents):
+        case = Case(int(parent), int(private['case_specimen'][row]), int(private['variant'][row]),
+                    int(private['tape_seed'][row]), data.task, str(private['mode'][row]),
+                    int(private['case_corridor'][row]), int(private['case_request'][row]),
+                    bool(data.stress[row]))
+        cue = bool(offered[row])
+        if row_id(case, cue) != data.episode_ids[row]:
+            raise PermissionError('Cannot reproduce the exact teacher gate case from the sealed archive')
+        arms = pairs.setdefault(case, set())
+        if cue in arms:
+            raise PermissionError('Teacher gate case duplicates a cue arm')
+        arms.add(cue)
+    if any(arms != {False, True} for arms in pairs.values()):
+        raise PermissionError('Teacher gate must reproduce both assigned start arms')
+    return list(pairs)
+
+
+def teacher_gate_rollout(path, previous_reader, model, calibration, nominal, args, plan):
+    """Run one frozen public teacher with both readers on the fresh gate cases."""
+    from .policy_analysis import teacher_route_evidence
+    from .policy_env import Budget, SurfaceSource, action_contract
+    from .policy_learning import NeuralPolicy, load_models
+
+    report = checked_round_teacher(path, previous_reader, plan)
+    budget = Budget(**report['budget'])
+    for data in nominal:
+        capture = json_read(data.paths[0].parent / 'capture.json')
+        if capture['action_contract'] != json.loads(json.dumps(action_contract(budget))):
+            raise PermissionError('Teacher gate playback requires the same actions and budgets as capture')
+    actor, _, _ = load_models(path.parent / 'teacher.pt', previous_reader, budget, args.device)
+    policy = NeuralPolicy(actor)
+    candidate = FrozenReader(model, calibration, plan.identity(), calibration['weights_sha256'])
+    source = SurfaceSource(args.split_manifest)
+    cases = teacher_gate_cases(by_task(nominal, 'full'))
+    rows, summary, physical = [], {}, {}
+    parents = np.asarray([case.parent for case in cases])
+    for cue in (False, True):
+        arms = {}
+        for name, reader in (('previous', previous_reader), ('candidate', candidate)):
+            executed = []
+            for case in cases:
+                episode = source.start(case, reader, budget, cue=cue)
+                history = []
+                while not episode.done:
+                    history.append(episode.observe())
+                    episode.step(policy.choose(history))
+                record = {**episode.state_record(), **teacher_route_evidence(episode), 'reader': name}
+                executed.append(record)
+            arms[name] = executed
+            rows.extend(executed)
+        before = np.asarray([bool(row['strict_joint']) for row in arms['previous']])
+        after = np.asarray([bool(row['strict_joint']) for row in arms['candidate']])
+        key = f'full:{int(cue)}'
+        summary[key] = paired(before, after, np.ones(len(cases), bool), parents)
+        physical[key] = {
+            arm: dict(cases=len(entries),
+                      present_side_cases=sum(row['side_present'] for row in entries),
+                      six_main_pairs=sum(row['physical_main_all_six'] for row in entries),
+                      six_main_and_side_pairs=sum(row['physical_main_all_six'] and row['physical_clean_side_pair']
+                                                  for row in entries))
+            for arm, entries in arms.items()
+        }
+    return dict(teacher_gate_sha256=digest(path), cases_per_cue=len(cases), paired_strict_joint=summary,
+                physical=physical, rows=rows)
 
 
 def gate(args):
     if (args.out / 'gate.json').exists():
         raise FileExistsError('Reader has already been assessed on the formal gate')
     info = json_read(args.out / 'fit.json')
+    plan = round_plan(args, info)
+    prior_paths = args.prior_gates or ([] if args.prior_gate is None else [args.prior_gate])
+    if args.prior_gates and args.prior_gate:
+        raise ValueError('Use either --prior-gates or --prior-gate')
+    if bool(args.teacher_gate) != bool(plan.index):
+        raise PermissionError('Co-training gates require the sealed public collection teacher')
     if args.active != info['recipe']['active']:
         raise ValueError('Gate active schedule differs from the sealed training protocol')
     calibration = json_read(args.out / 'calibration.json')
     weight_hash = digest(args.out / 'weights.pt')
     cal_hash = digest(args.out / 'calibration.json')
-    if (info['weights_sha256'] != weight_hash or calibration['weights_sha256'] != weight_hash
-            or calibration['fit_sha256'] != digest(args.out / 'fit.json')):
-        raise ValueError('Calibration and fit were not sealed for these reader weights')
-    model, _ = checkpoint_load(args.out / 'weights.pt', args.device)
+    sealed_calibration(info, calibration, plan, weight_hash, digest(args.out / 'fit.json'))
+    model, checkpoint = checkpoint_load(args.out / 'weights.pt', args.device)
+    plan.check(checkpoint, 'Gate weights')
     if info['split_manifest_sha256'] != digest(args.split_manifest):
         raise ValueError('Formal gate must retain the Stage 1/3 parent allocation')
     nominal = data_list(args, 'public', partition='reader_gate')
@@ -580,26 +770,29 @@ def gate(args):
     for keys in ('train_sources', 'tune_sources', 'extra_sources'):
         check_parents(info[keys], nominal_sources + stress_sources, (keys, 'reader gate'))
     check_parents(calibration['sources'], nominal_sources + stress_sources, ('reader calibration', 'reader gate'))
-    if any(not source.stress.all() for source in stress):
-        raise ValueError('Stress-gate input requires explicit held-deformation grades for every case')
-    if any(np.intersect1d(by_task(nominal, task).episode_ids, by_task(stress, task).episode_ids).size for task in TASKS):
-        raise ValueError('Stress and nominal gate archives must contain distinct capture episodes')
     identity = gate_identity(nominal, stress)
-    previous_reader = None
-    if info['stage'] == 3:
-        authorization = info['feedback_authorization']
-        verify_fresh_gate(args.prior_gate, authorization['stage1_gate_sha256'], identity)
-        previous_reader = load_frozen_reader(args.prior_gate.parent, device=args.device)
-        if previous_reader.fingerprint != authorization['stage1_reader']:
-            raise ValueError('Prior gate must be inside the exact Stage 1 frozen reader bundle')
+    lineage = info['round_lineage']
+    verify_fresh_gates(prior_paths, lineage, identity, plan)
+    references = {}
+    if plan.index:
+        if digest(args.teacher_gate) != lineage[-1]['teacher_gate_sha256']:
+            raise PermissionError('Reader gate must use the same teacher that supplied its feedback')
+        references['previous'] = load_frozen_reader(prior_paths[-1].parent, device=args.device)
+        if references['previous'].fingerprint != lineage[-1]['reader_fingerprint']:
+            raise PermissionError('Previous gate must accompany its exact frozen reader')
+        if plan.final:
+            references['warmstart'] = (references['previous'] if plan.index == 1 else
+                                       load_frozen_reader(prior_paths[0].parent, device=args.device))
+            if references['warmstart'].fingerprint != lineage[0]['reader_fingerprint']:
+                raise PermissionError('Warmstart gate must accompany its exact frozen reader')
     baseline = json_read(args.ablation / 'fit.json')
-    control, _ = checkpoint_load(args.ablation / 'weights.pt', args.device)
+    control, control_checkpoint = checkpoint_load(args.ablation / 'weights.pt', args.device)
+    plan.check(baseline, 'No-IPE fit')
+    plan.check(control_checkpoint, 'No-IPE weights')
     validate_control(info, baseline)
     control_cal = json_read(args.ablation / 'calibration.json')
-    if (baseline['weights_sha256'] != digest(args.ablation / 'weights.pt')
-            or control_cal['weights_sha256'] != baseline['weights_sha256']
-            or control_cal['fit_sha256'] != digest(args.ablation / 'fit.json')):
-        raise ValueError('Matched no-IPE weights, fit and calibration disagree')
+    sealed_calibration(baseline, control_cal, plan,
+                       digest(args.ablation / 'weights.pt'), digest(args.ablation / 'fit.json'))
     for a, b in zip(calibration['sources'], control_cal['sources'], strict=True):
         if a['public_sha256'] != b['public_sha256'] or a['private_sha256'] != b['private_sha256']:
             raise ValueError('Control temperature and correlation must use the same calibration bank')
@@ -623,14 +816,15 @@ def gate(args):
                 result[key]['obtained_cue_conditional'] = assess_stratum(
                     data, observed, with_cue, without_cue, mask & got, True,
                 )
-            primary_passed[key] = passes_stratum(result[key], task)
-            if previous_reader is not None:
-                improvement = improvement_from_previous(
-                    data, observed, previous_reader.model, previous_reader.calibration['correlation'],
+            primary_passed[key] = reader_cell_criteria(result[key], key, plan)
+            for label, reader in references.items():
+                audit_key = f'old_address_vs_{label}_reader'
+                result[key][audit_key] = improvement_from_previous(
+                    data, observed, reader.model, reader.calibration['correlation'],
                     mask, bool(cue), args.batch, args.device,
                 )
-                result[key]['stage3_vs_stage1_old_address'] = improvement
-                primary_passed[key]['improved_after_teacher_feedback'] = improvement['passed']
+                if plan.final and label == 'warmstart':
+                    primary_passed[key]['improved_after_teacher_feedback'] = result[key][audit_key]['passed']
             acceptance, _, _ = dispatched(observed['active_order'], with_cue, without_cue)
             ledgers.append(old_ledger(data, observed, mask, cue))
             outcome = (acceptance[:, 1:, 0] & observed['active_order']['correct'][:, 1:, 0]).any(-1)
@@ -640,19 +834,52 @@ def gate(args):
     independent_ipe = material_ablation(
         model, control, calibration, control_cal, stress, args.batch, args.device,
     )
-    material_release_passed = all(
-        independent_ipe.get(cell, {}).get(condition, {}).get('passed', False)
-        for cell in MATERIAL_RELEASE_CELLS for condition in MATERIAL_RELEASE_CONDITIONS
-    )
-    passed = all(all(x.values()) for x in primary_passed.values()) and material_release_passed
+    material_check = material_criteria(independent_ipe, final=plan.final)
+    requirements = {}
+    rollout_record = None
+    chart_support = None
+    if plan.index:
+        rollout = teacher_gate_rollout(args.teacher_gate, references['previous'], model, calibration,
+                                       nominal, args, plan)
+        rollout_path = args.out / 'teacher_rollout.json'
+        json_write(rollout_path, rollout)
+        closed_loop = rollout['paired_strict_joint']
+        rollout_record = dict(sha256=digest(rollout_path), cases_per_cue=rollout['cases_per_cue'],
+                              paired_strict_joint=closed_loop, physical=rollout['physical'])
+        if not plan.final:
+            old_improvement = [result[cell]['old_address_vs_previous_reader'] for cell in CELLS]
+            requirements['no_round_regression'] = (all(row['rows'] > 0 and row['excess_net'] >= 0
+                                                       for row in old_improvement)
+                                                   and all(row['net'] >= 0 for row in closed_loop.values()))
+            requirements['co_training_improvement'] = (any(row['passed'] for row in old_improvement) or
+                                                       any(positive_pair(row) for row in closed_loop.values()))
+    else:
+        latent = info['selected_latent']
+        rho, margin = latent.get('graph_geodesic_spearman'), latent.get('spatial_near_branch_margin')
+        requirements['topology_latent'] = rho is not None and rho >= .60 and margin is not None and margin > .5
+        chart_support = dict(fit=info['proximal_chart'], reader_gate=proximal_chart_coverage(nominal),
+                             stress_dev=proximal_chart_coverage(stress))
+        requirements['proximal_chart_coverage'] = all(
+            row['fraction'] is not None and row['fraction'] >= .95
+            for partition in chart_support.values() for row in partition.values()
+        )
+    material_required = plan.mode != 'intermediate'
+    passed = (all(all(x.values()) for x in primary_passed.values())
+              and (not material_required or material_check['passed']) and all(requirements.values()))
     ledger = args.out / 'old_address_ledger.npz'
     np.savez_compressed(ledger, **{
         key: np.concatenate([part[key] for part in ledgers], axis=0) for key in ledgers[0]
     })
     report = dict(
-        format=FORMAT, stage=info['stage'], passed=passed, weights_sha256=weight_hash,
+        format=FORMAT, **plan.identity(), passed=passed, release_ready=plan.final and passed, weights_sha256=weight_hash,
         calibration_sha256=cal_hash, fit_sha256=digest(args.out / 'fit.json'),
         nominal_sources=nominal_sources, stress_sources=stress_sources, ablation_weights_sha256=baseline['weights_sha256'],
+        ablation_fit_sha256=digest(args.ablation / 'fit.json'), ablation_calibration_sha256=digest(args.ablation / 'calibration.json'),
+        round_lineage=lineage, calibration_use=plan.calibration_use, requirements=requirements,
+        risk_ceiling=plan.risk_ceiling, coverage_floor=COVERAGE_FLOOR,
+        teacher_closed_loop=rollout_record, proximal_chart=chart_support,
+        diagnostic_scripted_route={key: {arm: row[f'{arm}_routes'] for arm in ('active', 'repeat')}
+                                   for key, row in result.items()},
         sample_identity=identity,
         old_address_ledger_sha256=digest(ledger),
         criteria=primary_passed, results=result, independent_material_ipe=independent_ipe,
@@ -662,33 +889,46 @@ def gate(args):
             diagnostic_cells=['cued:1'],
             materials_correlation=list(calibration['correlation']),
             control_correlation=list(control_cal['correlation']),
-            release_passed=material_release_passed,
+            required_for_gate=material_required,
+            release_passed=plan.final and material_check['passed'],
+            **material_check,
         ),
         start_flow=start_flow,
     )
     json_write(args.out / 'gate.json', report)
-    print(f'Reader gate {"passed" if passed else "failed"}; see {args.out / "gate.json"}', flush=True)
+    print(f'Reader {plan.mode} gate {"passed" if passed else "failed"}; see {args.out / "gate.json"}', flush=True)
 
 
 def freeze(args):
     if args.bundle.exists():
         raise FileExistsError(f'Reader bundle already exists at {args.bundle}')
-    names = ('weights.pt', 'fit.json', 'calibration.json', 'gate.json')
-    hashes = {name: digest(args.out / name) for name in names}
     fit_info = json_read(args.out / 'fit.json')
+    plan = round_plan(args, fit_info)
     calibration = json_read(args.out / 'calibration.json')
     gate_info = json_read(args.out / 'gate.json')
+    plan.check(gate_info, 'Reader gate')
+    names = ['weights.pt', 'fit.json', 'calibration.json', 'gate.json']
+    if plan.index:
+        names.append('teacher_rollout.json')
+        if gate_info['teacher_closed_loop']['sha256'] != digest(args.out / names[-1]):
+            raise PermissionError('The closed-loop teacher rollout changed since the reader gate')
+    hashes = {name: digest(args.out / name) for name in names}
+    sealed_calibration(fit_info, calibration, plan, hashes['weights.pt'], hashes['fit.json'])
     if (not gate_info['passed'] or gate_info['calibration_sha256'] != hashes['calibration.json']
             or gate_info['fit_sha256'] != hashes['fit.json']
-            or calibration['fit_sha256'] != hashes['fit.json']
-            or any(report['weights_sha256'] != hashes['weights.pt'] for report in (fit_info, calibration, gate_info))
-            or len({report['stage'] for report in (fit_info, calibration, gate_info)}) != 1):
+            or gate_info['weights_sha256'] != hashes['weights.pt']
+            or gate_info['round_lineage'] != fit_info['round_lineage']
+            or gate_info['release_ready'] is not plan.final):
         raise ValueError('Frozen reader requires a passed formal gate and consistent fit, weights, and calibration')
     result = dict(
-        format=FORMAT, stage=fit_info['stage'], sha256=hashes, extra_sources=fit_info['extra_sources'],
+        format=FORMAT, **plan.identity(), sha256=hashes, extra_sources=fit_info['extra_sources'],
+        split_manifest_sha256=fit_info['split_manifest_sha256'],
+        round_lineage=fit_info['round_lineage'], release_ready=gate_info['release_ready'],
         resume_identity=fit_info['resume_identity'], schema=dict(tasks=list(TASKS), actions=list(ACTIONS)),
         feedback_authorization=fit_info['feedback_authorization'],
     )
+    weights = torch.load(args.out / 'weights.pt', map_location='cpu', weights_only=True)
+    check_bundle_round(result, fit_info, calibration, gate_info, weights)
     args.bundle.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=args.bundle.parent, prefix='.reader-') as temporary:
         root = Path(temporary) / 'artifact'
@@ -701,8 +941,9 @@ def freeze(args):
 
 def dataset_arguments(parser, qualifier, *, required=False):
     for task in TASKS:
-        parser.add_argument(f'--{task}-{qualifier}', type=Path, required=required)
-        parser.add_argument(f'--{task}-{qualifier}-private', type=Path)
+        multi = {'nargs': '+'} if qualifier == 'extra' else {}
+        parser.add_argument(f'--{task}-{qualifier}', type=Path, required=required, **multi)
+        parser.add_argument(f'--{task}-{qualifier}-private', type=Path, **multi)
 
 
 def main():
@@ -712,6 +953,11 @@ def main():
         stage = commands.add_parser(name)
         stage.set_defaults(implementation=implementation)
         stage.add_argument('--out', type=Path, required=True)
+        stage.add_argument('--round', type=int, help='Reader round. 0 is Stage 1 warm-start.')
+        stage.add_argument('--rounds', '--total-rounds', dest='total_rounds', type=int, choices=(1, 2, 3),
+                           help='Total co-training rounds, default 2 on fit; sealed for later commands.')
+        stage.add_argument('--final-round', action='store_true', help='Assert this is the configured final round.')
+        stage.add_argument('--gate-mode', choices=GATE_MODES, help='Assert the gate mode for the configured round.')
         if name != 'freeze':
             stage.add_argument('--split-manifest', type=Path, default=HERE / 'split_manifest.json')
             stage.add_argument('--active', choices=ACTIONS[2:], default='window_plus')
@@ -722,13 +968,13 @@ def main():
             dataset_arguments(stage, 'tune', required=True)
             dataset_arguments(stage, 'extra')
             stage.add_argument('--resume', type=Path)
-            stage.add_argument('--stage1-reader', type=Path)
+            stage.add_argument('--previous-reader', '--stage1-reader', dest='previous_reader', type=Path)
             stage.add_argument('--teacher-gate', type=Path)
             stage.add_argument('--feedback-manifest', type=Path)
             stage.add_argument('--materials', choices=('on', 'off'), default='on')
-            stage.add_argument('--epochs', type=int, default=24)
+            stage.add_argument('--epochs', type=int, help='Default 24 for warm-start, 12 for co-training.')
             stage.add_argument('--width', type=int, default=48)
-            stage.add_argument('--lr', type=float, default=.001)
+            stage.add_argument('--lr', type=float, help='Default .001 for warm-start, .0004 for co-training.')
             stage.add_argument('--seed', type=int, default=374329)
             stage.add_argument('--geometry-rows', type=int, default=32)
             stage.add_argument('--panel-cases', type=int, default=64)
@@ -742,6 +988,8 @@ def main():
                 dataset_arguments(stage, 'stress', required=True)
                 stage.add_argument('--ablation', type=Path, required=True)
                 stage.add_argument('--prior-gate', type=Path)
+                stage.add_argument('--prior-gates', type=Path, nargs='+')
+                stage.add_argument('--teacher-gate', type=Path)
         else:
             stage.add_argument('--bundle', type=Path, required=True)
     args = parser.parse_args()

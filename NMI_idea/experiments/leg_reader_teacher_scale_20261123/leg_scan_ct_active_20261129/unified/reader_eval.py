@@ -7,7 +7,7 @@ from scipy.special import expit, logit
 from scipy.stats import beta, rankdata
 import torch
 
-from .reader import FRAMES, PROGRAMS, ROLES, SITES, candidate_evidence
+from .reader import FRAMES, ROLES, SITES, candidate_evidence
 from .reader_objective import nll
 
 COVERAGE_FLOOR = .25
@@ -76,7 +76,7 @@ def collect(model, data, correlation, cues, batch, device, histories=None, *, em
     archive = {}
     selected = np.arange(len(data.episode_ids)) if selected is None else np.asarray(selected)
     offered = cue_assignment(data)
-    prepared = data.prepare(model.config['materials'])
+    prepared = data.prepare(model.config['materials'], geometry_version=model.config['geometry_version'])
     keys = ('before_order', 'review_order_repeat', 'review_order_active',
             'repeat_order', 'active_order') if histories is None else histories
     for history in keys:
@@ -196,7 +196,7 @@ def risk_summary(accepted, correct, request, parents):
     }
 
 
-def fit_stratum(output, data, selected):
+def fit_stratum(output, data, selected, *, risk_ceiling=RISK_CEILING):
     selected = np.asarray(selected, bool) & output['cue_eligible']
     result = dict(temperature=[], bias=[], threshold=[], absent_threshold=[], risk_coverage=[], absence_risk=[])
     for role in range(2):
@@ -216,7 +216,7 @@ def fit_stratum(output, data, selected):
             risk = risk_summary(exists & (p >= cut), actual, requested, parents)
             table.append(dict(threshold=float(cut), **risk))
             if (threshold > 1. and risk['parent_cluster_upper95'] is not None
-                    and risk['parent_cluster_upper95'] <= RISK_CEILING
+                    and risk['parent_cluster_upper95'] <= risk_ceiling
                     and risk['coverage'] is not None and risk['coverage'] >= COVERAGE_FLOOR):
                 threshold = float(cut)
         result['temperature'].append(temperature)
@@ -232,7 +232,7 @@ def fit_stratum(output, data, selected):
             risk = risk_summary(accepted, truly_absent, requested, parents)
             absence_table.append(dict(threshold=float(cut), **risk))
             if (absence_cut > 1. and risk['parent_cluster_upper95'] is not None
-                    and risk['parent_cluster_upper95'] <= RISK_CEILING):
+                    and risk['parent_cluster_upper95'] <= risk_ceiling):
                 absence_cut = float(cut)
         result['absent_threshold'].append(absence_cut)
         result['risk_coverage'].append(table)

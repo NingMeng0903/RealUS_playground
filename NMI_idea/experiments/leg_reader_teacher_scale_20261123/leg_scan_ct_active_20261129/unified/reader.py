@@ -12,7 +12,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from .reader_geometry import (
-    IPE_WIDTH, SPECTRAL_WIDTH, kirchhoff_spectrum, projected_shaft, relative_ipe,
+    EXTENSION_SIGMA_MM, GEOMETRY_VERSION, IPE_WIDTH, LEGACY_IPE_WIDTH, SPECTRAL_WIDTH,
+    absolute_ipe, kirchhoff_spectrum, projected_shaft, relative_ipe,
 )
 
 ACTIONS = ('initial', 'repeat', 'window_plus', 'window_minus', 'trace')
@@ -24,7 +25,11 @@ PUBLIC_KEYS = (
     'echo', 'valid', 'response_valid', 'pose', 'axes', 'neutral_xyz', 'neutral_rotation',
     'site_center', 'anchor', 'anchor_neutral', 'anchor_valid', 'query_site', 'query_id',
 )
-NODE_WIDTH = 5 + 2 + 3 + PROGRAMS + FRAMES + 3 + 2 + 2 + 1 + IPE_WIDTH
+NODE_BASE_WIDTH = 5 + 2 + 3 + PROGRAMS + FRAMES + 3 + 2 + 2 + 1
+# Self-IPE and anchor-IPE are separate channels.  The final bit marks a
+# public neutral proximal extrapolation and exposes only chart uncertainty.
+NODE_WIDTH = NODE_BASE_WIDTH + 2 * IPE_WIDTH + 1
+LEGACY_NODE_WIDTH = NODE_BASE_WIDTH + LEGACY_IPE_WIDTH
 FLOOR = -1.e4
 EXP_FLOOR = -30.
 UNIT_EPS = 1.e-6
@@ -80,6 +85,10 @@ class Prepared:
     anchor_phase: torch.Tensor
     anchor_jacobian: torch.Tensor
     anchor_support: torch.Tensor
+    extrapolated: torch.Tensor
+    anchor_extrapolated: torch.Tensor
+    extrapolation_ramp: torch.Tensor
+    anchor_extrapolation_ramp: torch.Tensor
 
     def __len__(self):
         return len(self.valid)
@@ -91,10 +100,12 @@ class Prepared:
         return Prepared(*(getattr(self, field.name).to(device) for field in fields(self)))
 
 
-def prepare_public(public, *, task='full', materials=True, device='cpu'):
+def prepare_public(public, *, task='full', materials=True, geometry_version=GEOMETRY_VERSION, device='cpu'):
     """Whitelist public measurement fields. Row addresses remain immutable."""
     if task not in ('full', 'cued'):
         raise ValueError('Task must be full or cued')
+    if geometry_version not in ('v1', GEOMETRY_VERSION):
+        raise ValueError(f'Unsupported reader geometry version: {geometry_version}')
     public = {name: np.asarray(public[name]) for name in (
         *PUBLIC_KEYS, 'cue_address', 'cue_role', 'requested_role', 'program_kind',
     ) if name in public}
@@ -140,13 +151,15 @@ def prepare_public(public, *, task='full', materials=True, device='cpu'):
     if kind.shape != (b, SITES, PROGRAMS) or np.any((kind < 0) | (kind >= PROGRAMS)):
         raise ValueError('Program kind must be [B,6,5] using the public action vocabulary')
     if materials:
-        chart = projected_shaft(public, valid)
+        chart = projected_shaft(public, valid, geometry_version=geometry_version)
     else:
-        n = (IPE_WIDTH - 1) // 2
+        n = (LEGACY_IPE_WIDTH if geometry_version == 'v1' else IPE_WIDTH - 1) // 2
         chart = (
             np.zeros((*shape, n), np.float32), np.zeros((*shape, n, 3), np.float32),
             np.zeros((*shape, n), np.float32), np.zeros(shape, bool),
             np.zeros((b, n), np.float32), np.zeros((b, n, 3), np.float32), np.zeros(b, bool),
+            np.zeros(shape, bool), np.zeros(b, bool),
+            np.zeros(shape, np.float32), np.zeros(b, np.float32),
         )
 
     def tf(x):
@@ -184,6 +197,7 @@ class ReaderPrediction:
     task: torch.Tensor
     request: torch.Tensor
     row_quality: torch.Tensor
+    model_version: str = 'v2'
 
 
 def _scatter_rows(values, address, valid, rows):
@@ -221,17 +235,36 @@ def _view_overlap(prepared, order):
 class UnifiedReader(nn.Module):
     """Bidirectional, factorized multi-hypothesis inference on acquired echoes."""
 
-    def __init__(self, width=48, hypothesis_count=8, message_steps=SITES - 1, materials=True, dropout=.08):
+    def __init__(self, width=48, hypothesis_count=8, message_steps=SITES - 1, materials=True,
+                 dropout=.08, model_version='v2', geometry_version=None):
         super().__init__()
         if width < 16 or hypothesis_count < 2 or message_steps < 1:
             raise ValueError('Reader needs nontrivial width, multiple hypotheses and evidence updates')
+        if model_version not in ('v1', 'v2'):
+            raise ValueError(f'Unsupported reader model version: {model_version}')
+        if geometry_version is None:
+            geometry_version = model_version
+        if geometry_version not in ('v1', GEOMETRY_VERSION):
+            raise ValueError(f'Unsupported reader geometry version: {geometry_version}')
+        if model_version == 'v1' and geometry_version != 'v1':
+            raise ValueError('Legacy reader model must use legacy geometry')
+        self.model_version = model_version
+        self.geometry_version = geometry_version
+        self.ipe_width = LEGACY_IPE_WIDTH if model_version == 'v1' else IPE_WIDTH
         # Five updates let a message cross the six-site route. Explicit values
         # supplied by old weight bundles remain accepted for artifact loading.
         self.config = dict(width=width, hypothesis_count=hypothesis_count,
-                           message_steps=message_steps, materials=materials, dropout=dropout)
-        self.node = nn.Sequential(nn.Linear(NODE_WIDTH, width), nn.LayerNorm(width), nn.GELU(),
+                           message_steps=message_steps, materials=materials, dropout=dropout,
+                           model_version=model_version, geometry_version=geometry_version)
+        node_width = LEGACY_NODE_WIDTH if model_version == 'v1' else NODE_WIDTH
+        self.node = nn.Sequential(nn.Linear(node_width, width), nn.LayerNorm(width), nn.GELU(),
                                   nn.Linear(width, width))
-        self.material_edge = nn.Linear(IPE_WIDTH, 1, bias=False)
+        if model_version == 'v1':
+            self.material_edge = nn.Linear(LEGACY_IPE_WIDTH, 1, bias=False)
+        else:
+            self.material_edge = nn.Sequential(
+                nn.Linear(IPE_WIDTH, 16), nn.GELU(), nn.Linear(16, 1),
+            )
         self.graph = nn.Sequential(nn.Linear(2 * width + SPECTRAL_WIDTH, width), nn.LayerNorm(width), nn.GELU())
         self.graph_output = nn.Linear(width, width)
         self.link = nn.Linear(width, width // 2, bias=False)
@@ -273,7 +306,21 @@ class UnifiedReader(nn.Module):
         distance = (prepared.world[row] - prepared.anchor[:, None, None, :]).norm(dim=-1)
         residual = torch.where(anchor_used[:, None, None], 1.4 + .012 * distance.clamp_max(450.), 4.8)
         anchor_jacobian = prepared.anchor_jacobian[:, None, None, :, :]
-        anchor_variance = 2.5 ** 2 * anchor_jacobian.square().sum(-1)
+        anchor_extension_sigma = (
+            prepared.anchor_extrapolation_ramp[:, None, None, None] * EXTENSION_SIGMA_MM
+        )
+        anchor_variance = (
+            2.5 ** 2 + anchor_extension_sigma.square()
+        ) * anchor_jacobian.square().sum(-1)
+        if self.model_version == 'v1':
+            self_ipe = None
+        else:
+            self_residual = torch.where(
+                prepared.extrapolated[row],
+                phase.new_tensor(1.4) + .6 * prepared.extrapolation_ramp[row],
+                phase.new_tensor(1.4),
+            )
+            self_ipe = absolute_ipe(phase, jacobian, variance, support, self_residual)
         anchor_ipe = relative_ipe(
             phase, prepared.anchor_phase[:, None, None, :], jacobian, anchor_jacobian,
             variance, anchor_variance, support & (anchor_used & prepared.anchor_support)[:, None, None],
@@ -282,12 +329,18 @@ class UnifiedReader(nn.Module):
         kind = prepared.kind[batch, site, program]
         query = (site == prepared.query_site[:, None, None]) & ~prepared.task[:, None, None]
         query_type = F.one_hot(prepared.query_id, 3)[:, None, None, :] * query[..., None]
-        feature = torch.cat((
+        features = (
             prepared.appearance[row], prepared.beam[row], F.one_hot(kind, PROGRAMS),
             F.one_hot(frame, FRAMES), query_type.expand(b, SITES, count, 3), click_role,
             target_role[:, None, None, :].expand(b, SITES, count, 2),
             prepared.task[:, None, None, None].expand(b, SITES, count, 1), anchor_ipe,
-        ), dim=-1)
+        )
+        if self.model_version == 'v2':
+            features = features + (
+                self_ipe,
+                (prepared.extrapolated[row] & self.config['materials'])[..., None].to(phase.dtype),
+            )
+        feature = torch.cat(features, dim=-1)
         burst_base = torch.as_tensor(correlation, dtype=phase.dtype, device=phase.device)[prepared.kind]
         # An acquired alternative remains a first look if there is no earlier packet
         # at the site. Otherwise discount using actual overlap with past acquisitions.
@@ -497,12 +550,12 @@ class UnifiedReader(nn.Module):
             (1. - probability.sum(-1)).clamp_min(0.),
             _scatter_rows(self.junction(embedding).squeeze(-1).sigmoid(), packed_address, keep, rows),
             link - self.link_dustbin, support, packed_address, keep, x['cue_used'], prepared.task,
-            x['request'], _scatter_rows(quality, packed_address, keep, rows),
+            x['request'], _scatter_rows(quality, packed_address, keep, rows), self.model_version,
         )
 
 
 def candidate_evidence(prediction):
-    """Best same-packet pair of distinct acquired frames and its raw score."""
+    """Best same-packet pair of distinct frames with junction-aware side score."""
 
     def safe_sqrt(value):
         # sqrt'(0) is infinite. The shifted form is exactly zero at zero,
@@ -513,6 +566,17 @@ def candidate_evidence(prediction):
     b, s, rows, roles = prediction.probabilities.shape
     slots = rows // (PROGRAMS * FRAMES)
     scores = prediction.probabilities[..., :2].reshape(b, s, PROGRAMS, FRAMES, slots, 2)
+    junction = getattr(prediction, 'junction_probability', None)
+    if junction is None:
+        junction = torch.ones_like(prediction.probabilities[..., 0])
+    junction = junction.reshape(b, s, PROGRAMS, FRAMES, slots)
+    # A side claim is useful only when the same echo is also near a public
+    # junction.  Main-vessel evidence keeps the original score.  Archived v1
+    # readers were calibrated before the junction head existed; preserve their
+    # published scoring semantics when an old prediction is evaluated.
+    scores = scores.clone()
+    if getattr(prediction, 'model_version', 'v2') != 'v1':
+        scores[..., 1] = scores[..., 1] * junction
     best, slot = scores.max(dim=4)
     top, frames = best.topk(2, dim=3)
     pair_score = safe_sqrt(top.prod(dim=3))
@@ -575,15 +639,40 @@ class FrozenReader:
     @torch.no_grad()
     def predict(self, public, history, *, task='full', cue_mask=None):
         order = history if isinstance(history, (np.ndarray, torch.Tensor)) else history_order(history)
-        prepared = prepare_public(public, task=task, materials=self.model.config['materials'], device=self.device)
+        prepared = prepare_public(
+            public, task=task, materials=self.model.config['materials'],
+            geometry_version=self.model.config.get('geometry_version', GEOMETRY_VERSION), device=self.device,
+        )
         return self.model(prepared, order, correlation=self.calibration['correlation'], cue_mask=cue_mask)
 
     def decision(self, prediction):
         return decision(prediction, self.calibration)
 
 
+def reader_config_from_weights(weights):
+    """Return an explicit architecture config, including legacy descriptors.
+
+    Pre-v2 checkpoints did not serialize a model/geometry version.  Their
+    parameter shapes are unambiguous (the old node input and edge projection
+    widths), so infer v1 only for that exact signature; all new checkpoints
+    must carry the explicit v2 fields written by ``UnifiedReader.config``.
+    """
+    config = dict(weights.get('config', {}))
+    if 'model_version' not in config:
+        state = weights.get('state_dict', {})
+        node = state.get('node.0.weight')
+        edge = state.get('material_edge.weight')
+        legacy = (
+            node is not None and int(node.shape[-1]) == LEGACY_NODE_WIDTH
+            and edge is not None and tuple(edge.shape) == (1, LEGACY_IPE_WIDTH)
+        )
+        config['model_version'] = 'v1' if legacy else 'v2'
+    config.setdefault('geometry_version', config['model_version'])
+    return config
+
+
 def load_frozen_reader(bundle, *, require_gate=True, device='cpu'):
-    """Load an immutable Stage 1/3 artifact and verify evidence provenance."""
+    """Load an immutable reader and verify its evidence provenance."""
     bundle = Path(bundle)
     manifest = json.loads((bundle / 'manifest.json').read_text())
     if manifest['format'] != FORMAT:
@@ -611,6 +700,12 @@ def load_frozen_reader(bundle, *, require_gate=True, device='cpu'):
     weights = torch.load(bundle / 'weights.pt', map_location=device, weights_only=True)
     if weights.get('format') != FORMAT or weights.get('stage') != manifest['stage']:
         raise ValueError('Frozen weights format or stage differs from manifest')
-    model = UnifiedReader(**weights['config']).to(device)
+    from .reader_rounds import check_bundle_round
+    check_bundle_round(manifest, fit, calibration, gate, weights)
+    if manifest.get('round', 0) > 0:
+        rollout = manifest['sha256']['teacher_rollout.json']
+        if gate['teacher_closed_loop']['sha256'] != rollout or digest(bundle / 'teacher_rollout.json') != rollout:
+            raise PermissionError('Frozen reader has no matching closed-loop teacher evidence')
+    model = UnifiedReader(**reader_config_from_weights(weights)).to(device)
     model.load_state_dict(weights['state_dict'])
     return FrozenReader(model, calibration, manifest, digest(bundle / 'manifest.json'))

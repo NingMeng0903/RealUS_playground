@@ -140,12 +140,24 @@ def supervised(prediction, label, truth, rank):
     class_weight = prediction.role_logits.new_tensor(CLASS_WEIGHTS)[label.clamp_min(0)]
     role_loss = masked_mean(nll(prediction, label), class_weight * valid)
     role_events = (label[..., None] == torch.arange(2, device=label.device)) & valid[..., None]
+    # A side-branch hypothesis is meaningful at the queried junction only.
+    # Keep the public role label unchanged for identity loss, while restricting
+    # selection supervision to the physical junction evidence used at eval.
+    junction = truth['junction'].to(torch.bool) & valid
+    role_events = role_events.clone()
+    role_events[..., 1] &= junction
     event_mass = (prediction.hypothesis_probability[..., :-1] * role_events.transpose(2, 3)).sum(-1)
     event = torch.where(role_events.any(2), event_mass, prediction.hypothesis_probability[..., -1])
     selection = masked_mean(-event.clamp_min(1.e-7).log(), prediction.request & prediction.observed[..., None])
     junction = truth['junction'].float()
     junction_support = valid & (prediction.request[..., 1, None] | prediction.task[:, None, None])
     junction_weights = (1. + 2. * junction) * junction_support
+    # Give side-labelled rows enough weight to learn the distinction between
+    # a true query-junction witness and a geometrically similar remote side
+    # echo. This multiplies both positive and negative side examples.
+    junction_weights = junction_weights * torch.where(
+        label == 1, label.new_tensor(2.), label.new_tensor(1.),
+    )
     junction_loss = masked_mean(
         F.binary_cross_entropy(prediction.junction_probability.clamp(1.e-6, 1 - 1.e-6), junction,
                                reduction='none'), junction_weights,
@@ -162,12 +174,21 @@ def paired_loss(before, repeat, active, label, matched):
     # assignments are constrained against damage to avoid indiscriminate flips.
     target_gain = torch.where(correct, -.015, .15)
     monotonic = F.relu(updated - reference + target_gain)
-    if_repeat_improves = nll(repeat, label).detach()
+    repeat_nll = nll(repeat, label)
+    if_repeat_improves = repeat_nll.detach()
     active_advantage = F.relu(updated - if_repeat_improves + torch.where(correct, -.025, .07))
     repeat_confidence = repeat.probabilities.amax(-1)
     before_confidence = before.probabilities.detach().amax(-1)
-    redundant_gain = F.relu(repeat_confidence - before_confidence - .035)
-    return masked_mean(monotonic + .5 * active_advantage + .35 * redundant_gain, old)
+    # Repeating a correct old address must not be rewarded for becoming more
+    # confident. Only mistaken old assignments get the redundant-evidence term.
+    redundant_gain = F.relu(repeat_confidence - before_confidence - .035) * (~correct)
+    # Keep the repeat branch supervised. The reference is detached so this
+    # protects the repeat prediction without turning it into a second actor.
+    before_protect = F.relu(repeat_nll - reference + .01)
+    return masked_mean(
+        monotonic + .5 * active_advantage + .15 * redundant_gain + .25 * before_protect,
+        old,
+    )
 
 
 def training_loss(model, data, ids, device, cue_mask, correlation):
@@ -199,9 +220,12 @@ def training_loss(model, data, ids, device, cue_mask, correlation):
         before_role, before_selected, _, early_evidence = supervised(
             before, truth['label'], truth, histories['before_order'],
         )
+        repeat_role, repeat_selected, _, _ = supervised(
+            repeat, truth['label'], truth, histories['review_order_repeat'],
+        )
         evidence_from_review = supervised(review, truth['label'], truth, histories['review_order_active'])
-        role = .65 * role + .2 * before_role + .15 * evidence_from_review[0]
-        select = .8 * select + .2 * before_selected
+        role = .55 * role + .15 * before_role + .15 * repeat_role + .15 * evidence_from_review[0]
+        select = .70 * select + .15 * before_selected + .15 * repeat_selected
         evidential = .7 * evidential + .3 * early_evidence
         old = paired_loss(before, repeat, review, truth['label'], paired_changed)
     counterpart = data.feedback_partner[ids]

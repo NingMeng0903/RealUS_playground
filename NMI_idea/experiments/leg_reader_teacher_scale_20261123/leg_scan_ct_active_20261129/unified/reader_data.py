@@ -9,6 +9,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
 from .reader import ACTIONS, FRAMES, PROGRAMS, PUBLIC_KEYS, SITES, digest, history_order, prepare_public
+from .reader_geometry import GEOMETRY_VERSION
 
 ORDER_KEYS = ('before_order', 'repeat_order', 'active_order')
 EXTRA_PUBLIC = ('cue_address', 'cue_role', 'requested_role', 'program_kind',
@@ -38,7 +39,7 @@ class ReaderData:
     structural_drop: np.ndarray
     feedback_partner: np.ndarray
     prepared: object = None
-    prepared_with_materials: bool | None = None
+    prepared_schema: tuple[bool, str] | None = None
     geodesic_samples: list | None = None
     geometry: object = None
 
@@ -111,10 +112,12 @@ class ReaderData:
             'matched_feedback_pairs': int((self.feedback_partner >= 0).sum()),
         }
 
-    def prepare(self, materials):
-        if self.prepared is None or self.prepared_with_materials != materials:
-            self.prepared = prepare_public(self.public, task=self.task, materials=materials)
-            self.prepared_with_materials = materials
+    def prepare(self, materials, *, geometry_version=GEOMETRY_VERSION):
+        schema = (materials, geometry_version)
+        if self.prepared is None or self.prepared_schema != schema:
+            self.prepared = prepare_public(self.public, task=self.task, materials=materials,
+                                           geometry_version=geometry_version)
+            self.prepared_schema = schema
         return self.prepared
 
 

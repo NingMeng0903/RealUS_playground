@@ -111,10 +111,17 @@ def policy_panel(weights, teacher, mpc, reader, budget, device):
 def read_workflow(reader_path, teacher_gate, weights, teacher, mpc, budget, device):
     from .policy_analysis import require_teacher_gate
     from .reader import load_frozen_reader
+    from .teacher import reader_release_ready, reader_round
 
     reader = load_frozen_reader(reader_path, require_gate=True, device=device)
-    require_teacher_gate(teacher_gate, teacher, mpc, reader, stage=3)
+    if ("round" in reader.manifest or "release_ready" in reader.manifest) and not reader_release_ready(reader):
+        raise PermissionError("Deployment requires a reader marked release_ready")
+    require_teacher_gate(teacher_gate, teacher, mpc, reader, stage=3,
+                         expected_round=reader_round(reader), final_release=True,
+                         expected_total_rounds=reader.manifest.get("total_rounds"),
+                         expected_budget=budget)
     panel, details = policy_panel(weights, teacher, mpc, reader, budget, device)
+    details["reader_round"] = reader_round(reader)
     return reader, panel, details
 
 
@@ -124,7 +131,9 @@ def verify_student(details, student, student_gate, evaluation_path, teacher, tea
 
     development = read(student_gate)
     fit = development_partitions(manifest)["fit"]
+    from .teacher import reader_round
     if (details.get("stage") != 4 or details.get("phase") != "online" or details.get("task") != "both"
+            or details.get("reader_round") != reader_round(reader)
             or any(details.get(name, 0) <= 0 for name in ("iteration", "offline_tapes", "fresh_tapes", "updates"))
             or details.get("teacher_hash") != sha256(teacher) or details.get("mpc_hash") != sha256(mpc)
             or details.get("teacher_gate") != sha256(teacher_gate) or details.get("fit_parents") != fit):

@@ -30,7 +30,13 @@ def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    def default(item):
+        if isinstance(item, np.generic):
+            return item.item()
+        if isinstance(item, np.ndarray):
+            return item.tolist()
+        raise TypeError(f"Object of type {type(item).__name__} is not JSON serializable")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False, default=default) + "\n", encoding="utf-8")
     temporary.replace(path)
 
 
@@ -302,6 +308,95 @@ def evaluate(source, reader, cases, panel, budget, *, seed=4093):
     return dict(rows=rows, summaries=summary(rows), comparisons=compare(rows, seed=seed))
 
 
+def teacher_route_evidence(episode):
+    """Return evaluator-only physical route evidence for one closed-loop tape.
+
+    The public policy never receives this dictionary.  It is deliberately
+    derived after execution from the episode's private grading state so a
+    feedback manifest can state what was physically observable, what was
+    delivered, and whether a requested side branch was present.
+    """
+    delivery = episode.deliveries()
+    strict = np.asarray(delivery["strict"], dtype=bool)
+    history = tuple(getattr(episode, "history", ()))
+    cue_offered = bool(getattr(episode, "offer_cue", False))
+    public = getattr(episode, "public", {})
+    cue_valid = bool(np.asarray(public.get("cue_valid", False)).item()) if public else False
+    cue_failed = cue_offered and not cue_valid
+    available = np.asarray(delivery["available"], dtype=bool)
+    observed_sites = int(available.sum())
+    physically_started = bool(history) and not cue_failed
+    # A clean side pair is a physical property of the acquired packet.  It is
+    # deliberately independent of the reader's selected side decision: both
+    # target echoes must be valid, <6 mm, near the query junction, in one
+    # already-acquired packet, and in different frames.
+    clean_side_pair = False
+    clean_side_pair_count = 0
+    query_site = int(getattr(episode, "query_site", -1))
+    private = getattr(episode, "private", {})
+    if 0 <= query_site < SITES and all(key in private for key in ("side_target", "near_query_junction", "error_mm")):
+        target = np.asarray(private["side_target"])[query_site]
+        near = np.asarray(private["near_query_junction"])[query_site]
+        errors = np.asarray(private["error_mm"])[query_site]
+        valid = np.asarray(public.get("valid", np.zeros((SITES, 1, 1, 1), bool)))[query_site]
+        order = np.asarray(getattr(episode, "order", np.zeros((SITES, target.shape[0]), dtype=bool)))[query_site]
+        candidate = target & near & (errors < 6.) & valid
+        frame_hits = candidate.any(axis=-1).sum(axis=-1)
+        clean_side_pair_count = int(((frame_hits * (frame_hits - 1) // 2) * (order > 0)).sum())
+        clean_side_pair = clean_side_pair_count > 0
+    side_present = bool(getattr(episode, "side_present", False))
+    side_adjudicable = bool(getattr(episode, "side_enabled", False)
+                           and getattr(episode.case, "task", None) == "full")
+    side_correct = bool(delivery.get("side_correct", False))
+    side_wrong = bool(delivery.get("side_wrong", False))
+    side_decision = str(delivery.get("side_decision", "abstain"))
+    if not side_adjudicable:
+        side_outcome = "not_adjudicable"
+    elif not physically_started:
+        side_outcome = "not_observed"
+    elif side_present:
+        if side_correct:
+            side_outcome = "present_correct"
+        elif side_wrong:
+            side_outcome = "present_wrong"
+        else:
+            side_outcome = "present_abstain"
+    else:
+        if side_wrong:
+            side_outcome = "absent_wrong"
+        elif side_correct and side_decision == "absent":
+            side_outcome = "absent_correct_explicit"
+        elif side_decision == "abstain":
+            side_outcome = "absent_abstain"
+        else:
+            side_outcome = "absent_unresolved"
+    return {
+        "task": episode.case.task,
+        "parent": int(episode.case.parent),
+        "case_key": int(episode.case.uid),
+        "side_present": side_present,
+        "side_adjudicable": side_adjudicable,
+        "main_requested_sites": int(strict.size),
+        "main_strict_sites": int(strict.sum()),
+        "main_all_six": bool(physically_started and strict.size == SITES and strict.all()),
+        "physical_main_all_six": bool(physically_started and available.size == SITES and available.all()),
+        "physically_started": physically_started,
+        "cue_offered": cue_offered,
+        "cue_valid": cue_valid,
+        "cue_failed": cue_failed,
+        "empty_or_failed_cue": not physically_started,
+        "side_correct": bool(physically_started and side_correct),
+        "side_wrong": bool(physically_started and side_wrong),
+        "side_outcome": side_outcome,
+        "side_decision": side_decision,
+        "physical_clean_side_pair": bool(physically_started and side_present and side_adjudicable and clean_side_pair),
+        "physical_clean_side_pair_count": clean_side_pair_count,
+        "physically_observed_sites": observed_sites,
+        "elapsed_s": float(episode.elapsed),
+        "distance_mm": float(episode.distance),
+    }
+
+
 def gate(report, candidate, *, comparators=("belief_mpc", "fixed_review")):
     details = []
     for compare_result in report["comparisons"]:
@@ -321,7 +416,8 @@ def gate(report, candidate, *, comparators=("belief_mpc", "fixed_review")):
     return dict(passed=bool(details) and all(item["passed"] for item in details), strata=details)
 
 
-def require_teacher_gate(path, teacher, mpc, reader, *, stage):
+def require_teacher_gate(path, teacher, mpc, reader, *, stage, expected_round=None,
+                         final_release=None, expected_total_rounds=None, expected_budget=None):
     path = Path(path)
     report = json.loads(path.read_text(encoding="utf-8"))
     identity = dict(teacher=digest(teacher), mpc=digest(mpc), reader=reader.fingerprint)
@@ -329,9 +425,66 @@ def require_teacher_gate(path, teacher, mpc, reader, *, stage):
     if (report.get("stage") != stage or report.get("artifacts") != identity or not report.get("passed")
             or report.get("evaluation_sha256") != digest(evaluation)):
         raise PermissionError(f"Stage {stage} requires a passing paired teacher gate bound to the frozen artifacts")
-    recomputed = gate(json.loads(evaluation.read_text(encoding="utf-8")), "teacher")
+    contract = ("round" in report or "round" in reader.manifest
+                or "release_ready" in reader.manifest)
+    if contract:
+        if report.get("reader_fingerprint") != reader.fingerprint:
+            raise PermissionError("Teacher gate is not bound to the exact frozen reader")
+        reader_total = reader.manifest.get("total_rounds")
+        report_total = report.get("total_rounds")
+        if reader_total is not None and report_total != reader_total:
+            raise PermissionError("Teacher gate total_rounds differs from the frozen reader")
+        if expected_total_rounds is not None and report_total != expected_total_rounds:
+            raise PermissionError("Teacher gate total_rounds differs from the requested run")
+        # New gates seal both the human-readable budget and the complete
+        # action/physics execution contract.  Cross-check the immutable
+        # teacher and MPC artifacts so a caller cannot replay a gate under a
+        # different cap or action menu.
+        if "budget" not in report or "execution" not in report:
+            raise PermissionError("New teacher gates must seal budget and execution contract")
+        teacher_artifact = torch.load(teacher, map_location="cpu", weights_only=True)
+        mpc_artifact = torch.load(mpc, map_location="cpu", weights_only=True)
+        teacher_execution = teacher_artifact.get("execution")
+        mpc_execution = mpc_artifact.get("execution")
+        if (teacher_execution is None or mpc_execution is None
+                or report["execution"] != teacher_execution or report["execution"] != mpc_execution
+                or report["budget"] != teacher_execution.get("budget")):
+            raise PermissionError("Teacher gate budget/action contract is not sealed to its artifacts")
+        if (teacher_artifact.get("reader") != reader.fingerprint or mpc_artifact.get("reader") != reader.fingerprint
+                or any(teacher_artifact.get(key) != report.get(key)
+                       for key in ("stage", "round", "total_rounds", "final_release"))):
+            raise PermissionError("Teacher gate and checkpoints describe different release rounds or readers")
+        if expected_budget is not None:
+            if isinstance(expected_budget, dict):
+                wanted = {"seconds": float(expected_budget["seconds"]),
+                          "distance_mm": float(expected_budget["distance_mm"])}
+            else:
+                wanted = {"seconds": float(expected_budget.seconds),
+                          "distance_mm": float(expected_budget.distance_mm)}
+            got = {"seconds": float(report["budget"]["seconds"]),
+                   "distance_mm": float(report["budget"]["distance_mm"])}
+            if got != wanted:
+                raise PermissionError("Teacher gate budget differs from the requested replay budget")
+    if expected_round is not None and contract and report.get("round") != expected_round:
+        raise PermissionError(f"Teacher gate round {report.get('round')} does not match {expected_round}")
+    if final_release is True and contract and report.get("final_release") is not True:
+        raise PermissionError("A final teacher release requires final_release=true in its gate")
+    if final_release is False and report.get("final_release", False):
+        raise PermissionError("An intermediate teacher gate cannot be marked final_release")
+    evidence = json.loads(evaluation.read_text(encoding="utf-8"))
+    if contract and compare(evidence["rows"], seed=report["comparison_seed"]) != evidence["comparisons"]:
+        raise PermissionError("Teacher gate failed to reproduce from the sealed paired rollout rows")
+    recomputed = gate(evidence, "teacher")
     if not recomputed["passed"] or report["strata"] != recomputed["strata"]:
         raise PermissionError("The teacher gate does not match the paired closed-loop results")
+    if contract:
+        task = teacher_artifact["task"]
+        tasks = ("full", "cued") if task == "both" else (task,)
+        required = {(task, arm, comparator) for task in tasks for arm in ("with_cue", "without_cue")
+                    for comparator in ("belief_mpc", "fixed_review")}
+        found = {(row["task"], row["arm"], row["comparator"]) for row in recomputed["strata"]}
+        if found != required:
+            raise PermissionError("Teacher gate must include every assigned cue arm and comparator")
     if stage == 3 and not report.get("reduced_projection_kl"):
         raise PermissionError("Stage 3 did not reduce the fixed-prefix projection gap")
     return report

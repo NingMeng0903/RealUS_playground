@@ -437,7 +437,8 @@ def gate_status(gate: Mapping[str, Any] | None) -> tuple[str, str]:
     if gate is None:
         return "UNAVAILABLE", "primary gate.json not found (partial Stage 1 run)"
     if isinstance(gate.get("passed"), bool):
-        return ("PASS" if gate["passed"] else "FAIL"), "Primary reader gate"
+        mode = str(gate.get("gate_mode", "primary")).capitalize()
+        return ("PASS" if gate["passed"] else "FAIL"), f"{mode} reader gate"
     return "UNAVAILABLE", "gate.json has no boolean passed field"
 
 
@@ -458,6 +459,10 @@ def plot_gate(gate: Mapping[str, Any] | None, out: Path) -> Path:
              ha="center", va="top", fontsize=14, fontweight="semibold", color=color)
     fig.text(.5, .935, note, ha="center", va="top", fontsize=8.5, color="#69717a")
     rows = risk_rows(gate)
+    risk_ceiling = fraction((gate or {}).get("risk_ceiling"))
+    coverage_floor = fraction((gate or {}).get("coverage_floor"))
+    risk_ceiling = RISK_CEILING if risk_ceiling is None else risk_ceiling
+    coverage_floor = COVERAGE_FLOOR if coverage_floor is None else coverage_floor
     labels = [cell_label(row["cell"]).replace(" · ", "\n") + f" · {row['role']}" for row in rows]
     x = np.arange(len(rows))
     for ax, key, title, ylabel in ((risk_ax, "upper", "Delivery risk upper bound", "Parent-cluster upper 95%"),
@@ -470,15 +475,17 @@ def plot_gate(gate: Mapping[str, Any] | None, out: Path) -> Path:
             if value is None:
                 continue
             plotted = True
-            within_limit = value >= COVERAGE_FLOOR if key == "coverage" else value <= RISK_CEILING
+            within_limit = value >= coverage_floor if key == "coverage" else value <= risk_ceiling
             bar_color = "#3b8c67" if within_limit else "#c65347"
             ax.bar(index, value, color=bar_color, edgecolor="white", linewidth=.6, width=.72)
             count = f"\n{row['accepted'] if row['accepted'] is not None else '—'}/{row['requested'] if row['requested'] is not None else '—'}"
             ax.text(index, min(value + .025, 1.02), f"{value:.2f}{count}", ha="center", va="bottom", fontsize=7)
         if not plotted:
             no_data(ax, "unavailable (missing gate or zero denominator)")
-    risk_ax.axhline(RISK_CEILING, color="#b42318", linestyle=(0, (3, 2)), linewidth=1., label="ceiling=.20")
-    coverage_ax.axhline(COVERAGE_FLOOR, color="#b42318", linestyle=(0, (3, 2)), linewidth=1., label="floor=.25")
+    risk_ax.axhline(risk_ceiling, color="#b42318", linestyle=(0, (3, 2)), linewidth=1.,
+                    label=f"Ceiling {risk_ceiling:.0%}")
+    coverage_ax.axhline(coverage_floor, color="#b42318", linestyle=(0, (3, 2)), linewidth=1.,
+                        label=f"Floor {coverage_floor:.0%}")
     risk_ax.legend(frameon=False, fontsize=7.5, loc="upper right")
     coverage_ax.legend(frameon=False, fontsize=7.5, loc="lower right")
 
