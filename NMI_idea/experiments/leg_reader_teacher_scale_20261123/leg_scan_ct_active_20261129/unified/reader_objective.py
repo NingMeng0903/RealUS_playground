@@ -1,0 +1,207 @@
+"""Optimization losses for the unified reader. All graph targets are offline."""
+from __future__ import annotations
+
+import torch
+from torch.nn import functional as F
+
+from .reader import FLOOR, SITES
+
+LOSS_WEIGHTS = {
+    'role': 1., 'selection': .44, 'association': .24, 'junction': .22,
+    'geodesic': .26, 'cross_case': .07, 'old_address': .45, 'evidential': .24,
+}
+CLASS_WEIGHTS = (1., 2.1, 1., 1.25, 1.65)
+
+
+def masked_mean(values, support):
+    return (values * support).sum() / support.sum().clamp_min(1)
+
+
+def truth_arrays(data, ids, device):
+    return {
+        'label': torch.as_tensor(data.label[ids], device=device, dtype=torch.long),
+        'topology': torch.as_tensor(data.topology[ids], device=device, dtype=torch.long),
+        'presence': torch.as_tensor(data.present[ids], device=device),
+        'junction': torch.as_tensor(
+            data.private['near_query_junction'][ids].reshape(len(ids), SITES, -1), device=device,
+        ),
+    }
+
+
+def nll(prediction, label):
+    logs = prediction.role_logits.log_softmax(-1)
+    return -logs.gather(-1, label.clamp_min(0)[..., None]).squeeze(-1)
+
+
+def transport_loss(prediction, semantic):
+    """Partial entropic transport between all acquired compatible echoes.
+
+    Real slots compete for match mass while a finite-capacity dustbin allows
+    unmatched echoes and absent tracks. Labels only define the training target
+    distribution of real associations, never the correspondence graph.
+    """
+    b, s, c = prediction.packed_valid.shape
+    n = s * c
+    labels = semantic.gather(2, prediction.packed_address).reshape(b, n)
+    available = prediction.packed_valid.reshape(b, n)
+    link_support = prediction.link_support
+    real = prediction.link_logits.masked_fill(~link_support, FLOOR)
+    dust = torch.zeros_like(available, dtype=real.dtype).masked_fill(~available, FLOOR)
+    score = torch.cat((F.pad(real, (0, 0, 0, 1), value=0.),
+                       F.pad(dust, (0, 1), value=0.)[..., None]), dim=-1)
+    score = torch.cat((score[..., :n, :], F.pad(dust, (0, 1), value=0.)[:, None, :]), dim=-2)
+    count = available.sum(-1, keepdim=True)
+    log_mass = torch.where(available, 0., FLOOR).to(score)
+    log_mass = torch.cat((log_mass, count.clamp_min(1.).to(score).log()), dim=-1)
+    log_mass = log_mass - (2. * count.clamp_min(1)).to(score).log()
+    u = torch.zeros_like(log_mass)
+    v = torch.zeros_like(log_mass)
+    for _ in range(5):
+        u = log_mass - torch.logsumexp(score + v[:, None, :], dim=-1)
+        v = log_mass - torch.logsumexp(score + u[..., None], dim=-2)
+    transport = (score + u[..., None] + v[:, None, :])[:, :n]
+    log_conditional = transport - torch.logsumexp(transport, dim=-1, keepdim=True)
+    target = link_support & (labels[..., :, None] >= 0) & (labels[..., :, None] == labels[..., None, :])
+    target = torch.cat((target, ~target.any(-1, keepdim=True)), dim=-1)
+    return masked_mean(-(log_conditional * target).sum(-1) / target.sum(-1), available)
+
+
+def geometry_loss(prediction, data, ids):
+    losses = []
+    for batch, case in enumerate(ids):
+        address, distance = data.geodesic_samples[case]
+        if len(address) < 2:
+            continue
+        s, r = torch.as_tensor(address.T, device=prediction.embedding.device, dtype=torch.long)
+        visible = prediction.visible[batch, s, r]
+        emb = F.normalize(prediction.embedding[batch, s, r], dim=-1)
+        latent = torch.cdist(emb, emb).square() * .5
+        mm = torch.as_tensor(distance, device=emb.device, dtype=emb.dtype)
+        target = 1. - torch.exp(-mm / 55.)
+        eye = torch.eye(len(s), dtype=torch.bool, device=s.device)
+        weights = (visible[:, None] & visible[None, :] & ~eye).to(emb)
+        # Nearby distinct continuations and the branch transition are
+        # oversampled relative to distant nodes whose target saturates.
+        weights = weights * torch.where(mm < 70., 2., 1.)
+        losses.append(masked_mean(F.smooth_l1_loss(latent, target, reduction='none', beta=.12), weights))
+    return torch.stack(losses).mean() if losses else prediction.embedding.sum() * 0.
+
+
+def cross_case_loss(prediction, label):
+    # Align the same role across different shape/pose cases, keeping the
+    # case-local graph loss responsible for the along-vessel geometry.
+    z = F.normalize(prediction.embedding, dim=-1)
+    roles = F.one_hot(label.clamp_min(0), 5)[..., :3].to(z) * prediction.visible[..., None]
+    counts = roles.sum((1, 2))
+    mean = F.normalize(torch.einsum('bsrw,bsrc->bcw', z, roles), dim=-1)
+    cosine = torch.einsum('bcw,adw->bcad', mean, mean)
+    other = ~torch.eye(len(mean), device=mean.device, dtype=torch.bool)[:, None, :, None]
+    same = torch.eye(3, device=mean.device, dtype=torch.bool)[None, :, None, :]
+    support = (counts > 0)[:, :, None, None] & (counts > 0)[None, None, :, :] & other
+    return masked_mean(torch.where(same, .25 * (1. - cosine), F.relu(cosine - .35)), support)
+
+
+def evidential_loss(prediction, labels, present, rank):
+    seen = (prediction.visible[..., None] & (labels[..., None] == torch.arange(2, device=labels.device))).any(2)
+    rival_count = (prediction.visible & ((labels == 0) | (labels == 2))).sum(-1)
+    sufficient_observation = (rank.gt(0).sum(-1) >= 2) & (rival_count >= 2)
+    contextual = prediction.request.clone()
+    contextual[..., 1] |= prediction.task[:, None]
+    known = contextual & prediction.observed[..., None] & (
+        seen | (~present & sufficient_observation[..., None])
+    )
+    alpha = prediction.presence_alpha
+    index = (~present).long()
+    class_alpha = alpha.gather(-1, index[..., None]).squeeze(-1)
+    fit = torch.digamma(alpha.sum(-1)) - torch.digamma(class_alpha)
+    # Penalize confident opposing evidence. A present but unobserved branch
+    # remains low-evidence even if its revealed structural label is present.
+    opposing = alpha.gather(-1, (1 - index)[..., None]).squeeze(-1)
+    known_loss = masked_mean(fit + .015 * (opposing - 1.).square(), known)
+    unclear = contextual & prediction.observed[..., None] & ~known
+    return known_loss + .08 * masked_mean((alpha - 1.).square().sum(-1), unclear)
+
+
+def supervised(prediction, label, truth, rank):
+    valid = prediction.visible
+    class_weight = prediction.role_logits.new_tensor(CLASS_WEIGHTS)[label.clamp_min(0)]
+    role_loss = masked_mean(nll(prediction, label), class_weight * valid)
+    role_events = (label[..., None] == torch.arange(2, device=label.device)) & valid[..., None]
+    event_mass = (prediction.hypothesis_probability[..., :-1] * role_events.transpose(2, 3)).sum(-1)
+    event = torch.where(role_events.any(2), event_mass, prediction.hypothesis_probability[..., -1])
+    selection = masked_mean(-event.clamp_min(1.e-7).log(), prediction.request & prediction.observed[..., None])
+    junction = truth['junction'].float()
+    junction_support = valid & (prediction.request[..., 1, None] | prediction.task[:, None, None])
+    junction_weights = (1. + 2. * junction) * junction_support
+    junction_loss = masked_mean(
+        F.binary_cross_entropy(prediction.junction_probability.clamp(1.e-6, 1 - 1.e-6), junction,
+                               reduction='none'), junction_weights,
+    )
+    return role_loss, selection, junction_loss, evidential_loss(prediction, label, truth['presence'], rank)
+
+
+def paired_loss(before, repeat, active, label, matched):
+    old = before.visible & repeat.visible & active.visible & matched[:, None, None]
+    reference = nll(before, label).detach()
+    updated = nll(active, label)
+    correct = before.role_logits.argmax(-1) == label
+    # Improvements target mistaken or weak old assignments. Correct confident
+    # assignments are constrained against damage to avoid indiscriminate flips.
+    target_gain = torch.where(correct, -.015, .15)
+    monotonic = F.relu(updated - reference + target_gain)
+    if_repeat_improves = nll(repeat, label).detach()
+    active_advantage = F.relu(updated - if_repeat_improves + torch.where(correct, -.025, .07))
+    repeat_confidence = repeat.probabilities.amax(-1)
+    before_confidence = before.probabilities.detach().amax(-1)
+    redundant_gain = F.relu(repeat_confidence - before_confidence - .035)
+    return masked_mean(monotonic + .5 * active_advantage + .35 * redundant_gain, old)
+
+
+def training_loss(model, data, ids, device, cue_mask, correlation):
+    prepared = data.prepare(model.config['materials']).subset(ids).to(device)
+    truth = truth_arrays(data, ids, device)
+    histories = {
+        key: torch.as_tensor(value[ids], device=device)
+        for key, value in data.order.items()
+    }
+    order = histories['active_order']
+    active = model(prepared, order, cue_mask=cue_mask, correlation=correlation)
+    role, select, junction, evidential = supervised(active, truth['label'], truth, order)
+    align = transport_loss(active, truth['topology'])
+    geo = geometry_loss(active, data, ids)
+    cross = cross_case_loss(active, truth['label'])
+    matched = torch.as_tensor(data.matched_pair[ids], device=device)
+    old = role * 0.
+    if matched.any():
+        before = model(prepared, histories['before_order'], cue_mask=cue_mask, correlation=correlation, stable=True)
+        repeat = model(prepared, histories['review_order_repeat'], cue_mask=cue_mask, correlation=correlation,
+                       stable=True)
+        review = model(prepared, histories['review_order_active'], cue_mask=cue_mask, correlation=correlation,
+                       stable=True)
+        before_role, before_selected, _, early_evidence = supervised(
+            before, truth['label'], truth, histories['before_order'],
+        )
+        evidence_from_review = supervised(review, truth['label'], truth, histories['review_order_active'])
+        role = .65 * role + .2 * before_role + .15 * evidence_from_review[0]
+        select = .8 * select + .2 * before_selected
+        evidential = .7 * evidential + .3 * early_evidence
+        old = paired_loss(before, repeat, review, truth['label'], matched)
+    counterpart = data.feedback_partner[ids]
+    realized = counterpart >= 0
+    if realized.any():
+        current = prepared.subset(realized)
+        matching = data.prepare(model.config['materials']).subset(counterpart[realized]).to(device)
+        cue = cue_mask[realized]
+        current_cases = ids[realized]
+        past = model(current, data.order['feedback_prefix_order'][current_cases], cue_mask=cue,
+                     correlation=correlation, stable=True)
+        retry = model(matching, data.order['feedback_review_order'][counterpart[realized]], cue_mask=cue,
+                      correlation=correlation, stable=True)
+        review = model(current, data.order['feedback_review_order'][current_cases], cue_mask=cue,
+                       correlation=correlation, stable=True)
+        paired = torch.ones(int(realized.sum()), device=device, dtype=torch.bool)
+        old = old + paired_loss(past, retry, review, truth['label'][realized], paired)
+    terms = dict(role=role, selection=select, association=align, junction=junction, geodesic=geo,
+                 cross_case=cross, old_address=old, evidential=evidential)
+    total = sum(LOSS_WEIGHTS[key] * value for key, value in terms.items())
+    return total, {key: float(value.detach()) for key, value in terms.items()}
