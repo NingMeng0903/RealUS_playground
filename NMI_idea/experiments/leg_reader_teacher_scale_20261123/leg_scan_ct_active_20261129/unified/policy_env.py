@@ -296,6 +296,7 @@ class SurfaceEpisode:
         self.patch = draw_patch(rng, patch_contact) if case.mode == "occluded" and not patch_contact.missing else None
         self.public, self.private = blank(FIELDS), blank(GRADES)
         self.public.update(cue_address=np.full(4, -1, dtype=np.int8), cue_valid=np.array(False),
+                           cue_offered=np.array(self.offer_cue),
                            cue_role=np.array(-1, dtype=np.int8), corridor_id=np.array(case.corridor, dtype=np.int8),
                            frame_material=np.zeros(FRAME_SHAPE + (4,), dtype=np.float32),
                            program_kind=np.zeros((SITES, PACKETS), dtype=np.int8),
@@ -400,6 +401,8 @@ class SurfaceEpisode:
         return Plan(site, destination, stop, end, distance, gate, command.force, tuple(path))
 
     def plans(self):
+        if self.done:
+            return (None,) * len(ACTIONS)
         if self._plan_cache is None:
             distinct = set()
             plans = [None]
@@ -583,23 +586,28 @@ class SurfaceEpisode:
         return vector.astype(np.float32)
 
     def potential(self):
+        """Belief in the fixed task targets, using training-only echo grades."""
         if self.done:
             return 0.
         output = self.prediction()
-        true = self.private["truth"].reshape(SITES, -1)
-        observed = self.public["valid"].reshape(SITES, -1) & as_numpy(output.visible)[0]
-        grade = np.full_like(true, ROLE_RIVAL)
-        grade[true == self.target] = ROLE_TARGET
-        grade[self.private["side_target"].reshape(SITES, -1)] = ROLE_SIDE
-        grade[true == -1], grade[true == -2] = ROLE_DUSTBIN, ROLE_MERGE
-        marginal = np.take_along_axis(as_numpy(output.probabilities)[0], grade[..., None], -1)[..., 0]
-        terms = np.log(np.clip(marginal[observed], 1.e-6, 1.))
-        existence = as_numpy(output.presence_alpha)[0, self.query_site, 1]
-        present = existence[int(not self.side_present)] / max(1.e-6, existence.sum())
-        # A finite factorized log belief in true observed identities and side
-        # status. Normalization bounds the scale as packets accumulate.
-        present_term = np.log(np.clip(present, 1.e-6, 1.)) if self.side_enabled else 0.
-        return float((terms.mean() if len(terms) else 0.) + present_term)
+        marginals = as_numpy(output.hypothesis_probability)[0, :, :, :-1]
+        clean = (self.public["valid"].reshape(SITES, -1) & as_numpy(output.visible)[0]
+                 & (self.private["error_mm"].reshape(SITES, -1) < 6.))
+        main = clean & self.private["target_mask"].reshape(SITES, -1)
+        total = np.where(main, marginals[:, ROLE_TARGET], 0.).sum()
+        terms = SITES
+        if self.case.task == "full" and self.side_enabled:
+            terms += 1
+            query = self.query_site
+            if self.side_present:
+                side = (clean[query] & self.private["side_target"][query].reshape(-1)
+                        & self.private["near_query_junction"][query].reshape(-1))
+                total += np.where(side, marginals[query, ROLE_SIDE], 0.).sum()
+            elif as_numpy(output.observed)[0, query]:
+                evidence = as_numpy(output.presence_alpha)[0, query, ROLE_SIDE]
+                # The uninformative Dirichlet prior contributes zero reward.
+                total += max(0., 2. * evidence[1] / evidence.sum() - 1.)
+        return float(np.clip(total / terms, 0., 1.))
 
     def deliveries(self):
         prediction = self.prediction()
@@ -683,7 +691,7 @@ class SurfaceEpisode:
         delivered = bool(packets[0] == packets[1] and frames[0] != frames[1]
                          and self.order[self.query_site, packets[0]] > 0 and self.public["valid"][key].all()
                          and self.private["side_target"][key].all() and (self.private["error_mm"][key] < 6.).all()
-                         and self.private["near_query_junction"][key].any())
+                         and self.private["near_query_junction"][key].all())
         return delivered, not delivered, "delivery"
 
     def step(self, action, *, rho=.025, potential_weight=.35, synchronized_gate=None):

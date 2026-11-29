@@ -53,7 +53,10 @@
 这里的命令供首次执行前逐项审查。设 `D` 指向本轮采集目录，`R` 指向全新的运行目录，`device` 取 `cuda` 或 `cpu`。每份公开档案对应同名的 `_private.npz` 监督／评分文件。采集入口分别为两项任务输出 `capture_full.npz` 和 `capture_cued.npz`。
 
 ```bash
-python -m unified.capture --split fit --out-dir "$D/fit"
+python -m unified.capture --split fit --out-dir "$D/fit" --blocks 6
+for partition in tune calibration reader_gate stress_dev; do
+  python -m unified.capture --split "$partition" --out-dir "$D/$partition" --blocks 4
+done
 python -m unified.reader_train fit --out "$R/ipe" --device "$device" \
   --full-train "$D/fit/capture_full.npz" --cued-train "$D/fit/capture_cued.npz" \
   --full-tune "$D/tune/capture_full.npz" --cued-tune "$D/tune/capture_cued.npz"
@@ -65,7 +68,9 @@ python -m unified.reader_train gate --out "$R/ipe" --device "$device" --ablation
 python -m unified.reader_train freeze --out "$R/ipe" --bundle "$R/reader_frozen"
 ```
 
-`tune`、`calibration`、`reader_gate`、`stress_dev` 各自在独立目录采集，`--blocks` 决定每个父组的配对采集量。运行 gate 前，在同批数据上用 `--materials off` 拟合 `$R/no_ipe`，并在相同校准集上对该对照独立校准。Stage 3 使用第二组校准父组 `calibration_stage3` 和新的门控噪声带。
+权重在调参父组上选择。全腿与局部各按是否分配提示分别汇总，再按同址纠错、双帧正确率与覆盖、续扫结果及 NLL 的排名综合选 epoch。排序分项记录在 `learning_curves.json` 和 `fit.json` 中。正式门控与校准仍使用各自的分区。
+
+正式采集默认每个拟合父组 6 个 block，其余分区 4 个。各分区使用不同的默认噪声种子。每个 block 包含四种可见／缺支条件和两个提示组。显式 `--blocks 1` 供链路烟测。父组仍是区间估计的单位。运行 gate 前，在同批数据上用 `--materials off` 拟合 `$R/no_ipe`，并在相同校准集上对该对照独立校准。Stage 3 使用第二组校准父组 `calibration_stage3` 和新的门控噪声带。
 
 [读图训练入口与全部参数](reader_train.py) · [读图固定探针](reader_panel.py) · [采集、预算与公开学生观察量](policy_env.py)
 
@@ -83,7 +88,16 @@ Stage 3 对两套读图器分别运行 `reader_train fit`，沿用 Stage 1 对�
 --feedback-manifest $R/feedback/feedback.json
 ```
 
-两臂随后在第二批校准父组上各自重校准。Stage 3 的 gate 增加 `--prior-gate "$R/reader_frozen/gate.json"`，核查与 Stage 1 的病例／噪声带未重复。读图验收同时输出 `old_address_ledger.npz`，逐条保留复查前、等时同窗和主动复查的旧址判读。以通过门控的新读图器为 `$R/reader_s3_frozen`，刷新教师并训练学生的两个入口如下。
+两臂随后在第二批校准父组上各自重校准。
+Stage 3 普通与强形变门控复用预留父组，采新噪声带。预先指定本轮种子。
+
+```bash
+python -m unified.capture --split calibration_stage3 --out-dir "$D/stage3/calibration"
+python -m unified.capture --split reader_gate --out-dir "$D/stage3/reader_gate" --seed 1826405
+python -m unified.capture --split stress_dev --out-dir "$D/stage3/stress_dev" --seed 1826406
+```
+
+Stage 3 的 gate 增加 `--prior-gate "$R/reader_frozen/gate.json"`，核查与 Stage 1 的病例／噪声带未重复。读图验收同时输出 `old_address_ledger.npz`，逐条保留复查前、等时同窗和主动复查的旧址判读。以通过门控的新读图器为 `$R/reader_s3_frozen`，刷新教师并训练学生的两个入口如下。
 
 ```bash
 python -m unified.teacher refine --reader "$R/reader_s3_frozen" --previous-reader "$R/reader_frozen" \
@@ -92,4 +106,4 @@ python -m unified.student --reader "$R/reader_s3_frozen" --teacher "$R/teacher_s
   --out "$R/student_s4" --device "$device"
 ```
 
-学生固定探针可从 `policy_probes_fit.npz` 与 `policy_probes.npz` 生成跨检查点对齐图。实际接触轨迹存于 `probe_traces_before.json` 与 `probe_traces_after.json`。训练期间的阶段报告在各自的 `learning_curves.json`、`evaluation.json` 和 gate 文件内。
+学生固定探针可从 `policy_probes_fit.npz` 与 `policy_probes.npz` 生成跨检查点对齐图。使用 `visualize embedding --kind student --color action|entropy|bone-shadow` 选择动作类别、熵或骨影着色，投影以最后给出的检查点作参照。骨影用实际已采位置的离线评分信息标注。实际接触轨迹存于 `probe_traces_before.json` 与 `probe_traces_after.json`，可输出 3D 路径与展开的材料坐标 `(θ,h)` 图。训练期间的阶段报告在各自的 `learning_curves.json`、`evaluation.json` 和 gate 文件内。

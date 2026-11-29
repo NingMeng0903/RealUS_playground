@@ -3,9 +3,11 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from .policy_env import semi_markov_potential
-from .policy_learning import Actor, Critic, Episode, Replay
+from .policy_learning import (Actor, Critic, Episode, Replay, conservative_executed_q,
+                              smdp_bootstrap_target)
 from .student import training_batch
 
 
@@ -35,3 +37,43 @@ def test_privileged_critics_own_distinct_parameters():
     assert not parameter_ids[0] & parameter_ids[1]
     assert not parameter_ids[0] & parameter_ids[2]
     assert not parameter_ids[1] & parameter_ids[2]
+
+
+def test_smdp_target_masks_lagged_next_value_at_terminal():
+    reward = torch.tensor([1., 2.])
+    gamma = torch.tensor([.25, .5])
+    terminal = torch.tensor([True, False])
+    next_v = torch.tensor([float("nan"), 3.])
+    target = smdp_bootstrap_target(reward, gamma, terminal, next_v)
+    assert target.tolist() == pytest.approx([1., 3.5])
+
+
+def test_conservative_q_ignores_unexecuted_action_values():
+    q = torch.tensor([
+        [[1., 2., 3.], [4., 5., 6.]],
+        [[.5, 20., 30.], [3., 50., 60.]],
+    ])
+    actions = torch.tensor([0, 2])
+    baseline = conservative_executed_q(q, actions)
+    changed = q.clone()
+    changed[:, 0, 1:] += 1.e6
+    changed[:, 1, :2] += 1.e6
+    assert torch.equal(conservative_executed_q(changed, actions), baseline)
+
+
+def test_public_continuation_replay_is_bounded_and_action_filtered():
+    from types import SimpleNamespace
+
+    def step(public):
+        return SimpleNamespace(public_continuation=public)
+
+    first = Episode([step(False), step(True)], {"case_key": 31}, "teacher_online")
+    second = Episode([step(True)], {"case_key": 32}, "teacher_online")
+    replay = Replay(source="teacher_online", capacity=1,
+                    step_filter=lambda item: item.public_continuation)
+    replay.append(first)
+    assert replay.transition_count == 1
+    assert all(index == 1 for _, index in replay.sample(np.random.default_rng(2), 8))
+    replay.append(second)
+    assert len(replay.episodes) == 1
+    assert replay.transition_count == 1

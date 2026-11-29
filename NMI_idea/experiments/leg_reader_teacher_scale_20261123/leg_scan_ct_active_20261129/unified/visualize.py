@@ -72,6 +72,42 @@ def groups(panel, kind):
     return np.char.add(np.char.add(data["task"].astype(str), " / "), data["arm"].astype(str))
 
 
+def color_data(panel, kind, color):
+    """Return per-probe color values without changing the stored embedding."""
+    if color == "task-arm":
+        return groups(panel, kind), False, False
+    if kind != "student":
+        raise ValueError("Action, entropy and bone-shadow colors are student-only panels")
+    if color == "action":
+        from .policy_env import ACTIONS
+
+        actions = np.asarray(panel.data["action"], dtype=np.int64).ravel()
+        if len(actions) != len(panel.ids) or ((actions < 0) | (actions >= len(ACTIONS))).any():
+            raise ValueError("Student panels must store one legal menu index per fixed probe")
+        categories = {"window": "alternate window", "tilt": "alternate window", "trace": "trace",
+                      "revisit": "revisit", "advance": "advance", "repeat": "repeat",
+                      "compress": "compression", "commit": "commit"}
+        names = np.asarray([categories[action.name.split("_", 1)[0]] for action in ACTIONS])
+        return names[actions], False, False
+    if color == "entropy":
+        entropy = np.asarray(panel.data["entropy"], dtype=float).ravel()
+        if len(entropy) != len(panel.ids) or not np.isfinite(entropy).all():
+            raise ValueError("Student panels must store finite belief entropy for every probe")
+        return entropy, True, False
+    if color == "bone-shadow":
+        if "bone_shadow" not in panel.data:
+            return np.full(len(panel.ids), "unavailable (old archive)", dtype="U32"), False, True
+        shadow = np.asarray(panel.data["bone_shadow"], dtype=float).ravel()
+        if len(shadow) != len(panel.ids):
+            raise ValueError("Student bone-shadow metadata must align with fixed probe IDs")
+        labels = np.full(len(shadow), "unavailable (old archive)", dtype="U32")
+        available = np.isfinite(shadow)
+        labels[available & (shadow > .5)] = "bone shadow"
+        labels[available & (shadow <= .5)] = "no bone shadow"
+        return labels, False, bool((~available).any())
+    raise ValueError(f"Unsupported embedding color: {color}")
+
+
 def project(training, evaluation, args):
     from sklearn.manifold import TSNE
 
@@ -103,7 +139,11 @@ def project(training, evaluation, args):
         raise ValueError("Projection fitting and evaluation must use separate anatomy parents")
     stride_rng = np.random.default_rng(args.seed)
     chosen = np.sort(stride_rng.choice(len(first.ids), min(args.max_fit, len(first.ids)), replace=False))
-    reference = first.value[chosen] - first.value[chosen].mean(axis=0)
+    # Keep the fixed train/eval identities and fit each checkpoint's held
+    # transform, but use the last supplied checkpoint as the shared landmark
+    # frame.  This makes the final released representation the visual anchor.
+    anchor = training[-1]
+    reference = anchor.value[chosen] - anchor.value[chosen].mean(axis=0)
     aligned_fit, aligned_view = [], []
     for fit, view in zip(training, evaluation):
         start = fit.value[chosen]
@@ -156,12 +196,27 @@ def plot_embeddings(args):
     load = reader_panels if args.kind == "reader" else lambda paths: policy_panels(paths, args.policy)
     training, evaluation = load(args.fit), load(args.eval)
     locations, fit_parents, test_parents, chosen = project(training, evaluation, args)
-    labels = groups(evaluation[0], args.kind)
-    palettes = dict(zip(np.unique(labels), plt.cm.tab10.colors))
+    color = getattr(args, "color", "task-arm")
+    panel_colors = [color_data(panel, args.kind, color) for panel in evaluation]
+    continuous = any(item[1] for item in panel_colors)
+    missing_bone_shadow = any(item[2] for item in panel_colors)
+    if continuous:
+        finite = np.concatenate([values[np.isfinite(values)] for values, _, _ in panel_colors])
+        if not len(finite):
+            raise ValueError("Entropy coloring requires finite vascular belief entropy")
+        color_limits = float(finite.min()), float(finite.max())
+        if color_limits[0] == color_limits[1]:
+            color_limits = color_limits[0], color_limits[1] + 1.e-6
+    else:
+        categories = np.unique(np.concatenate([values for values, _, _ in panel_colors]))
+        palette = plt.cm.tab20(np.linspace(0., 1., max(1, len(categories))))
+        palettes = dict(zip(categories.tolist(), palette))
     figure, axes = plt.subplots(1, len(locations), figsize=(5.0 * len(locations), 5.1),
                                sharex=True, sharey=True, squeeze=False, layout="constrained")
     report = []
-    for index, (panel, coords, axis) in enumerate(zip(evaluation, locations, axes[0])):
+    colorbar = None
+    for index, (panel, coords, axis, panel_color) in enumerate(zip(evaluation, locations, axes[0], panel_colors)):
+        labels, _, _ = panel_color
         metrics = {"checkpoint": panel.title, "probe_count": len(coords)}
         for field in ("task", "cue", "has_cue", "case_stress", "chart_supported"):
             if field in panel.data:
@@ -183,21 +238,44 @@ def plot_embeddings(args):
                     axis.annotate("", xy=coords[row], xytext=locations[0][row],
                                   arrowprops=dict(arrowstyle="->", alpha=.35, linewidth=.8,
                                                   color="#27956b" if current[row] else "#c65347"))
-        for group, color in palettes.items():
-            mask = labels == group
-            axis.scatter(*coords[mask].T, label=group, c=[color], s=14, alpha=.7, linewidths=0, zorder=2)
+        if continuous:
+            values = labels
+            colorbar = axis.scatter(*coords.T, c=values, cmap="viridis", vmin=color_limits[0],
+                                    vmax=color_limits[1], s=14, alpha=.78, linewidths=0, zorder=2)
+            metrics["belief_entropy_nats"] = dict(min=float(np.nanmin(values)), max=float(np.nanmax(values)),
+                                                   mean=float(np.nanmean(values)))
+        else:
+            for group, group_color in palettes.items():
+                mask = labels == group
+                axis.scatter(*coords[mask].T, label=group, c=[group_color], s=14, alpha=.7,
+                              linewidths=0, zorder=2)
+            values, counts = np.unique(labels, return_counts=True)
+            metrics["color_counts"] = {str(value): int(count) for value, count in zip(values, counts)}
         axis.set_title(panel.title)
         axis.set_aspect("equal", adjustable="box")
         axis.set_xticks([])
         axis.set_yticks([])
         report.append(metrics)
-    axes[0, -1].legend(frameon=False, loc="best", fontsize=8)
+    if continuous:
+        figure.colorbar(colorbar, ax=list(axes[0]), label="Vascular belief entropy (nats)")
+    else:
+        axes[0, -1].legend(frameon=False, loc="best", fontsize=8)
     figure.suptitle("Fixed held probes in a shared t-SNE projection")
     args.out_dir.mkdir(parents=True, exist_ok=False)
     figure.savefig(args.out_dir / "embeddings.png", dpi=180)
     plt.close(figure)
     results = {
-        "projection": "Training landmarks, orthogonal alignment, shared t-SNE, held-point interpolation",
+        "projection": "Training landmarks, orthogonal alignment to the last supplied checkpoint, shared t-SNE, held-point interpolation",
+        "alignment_anchor": training[-1].title,
+        "color": color,
+        "color_note": ("Entropy is measured from the acquired-prefix vascular belief, in nats."
+                       if color == "entropy" else
+                       "Bone-shadow uses the latest actually acquired physical_log entry; older archives without that field are marked unavailable."
+                       if color == "bone-shadow" else
+                       "Action colors use the checkpoint's selected action category."
+                       if color == "action" else
+                       "Colors show task and cue arm."),
+        "bone_shadow_missing_old_archive": missing_bone_shadow,
         "fit_landmarks_per_checkpoint": len(chosen),
         "fit_parents": sorted(fit_parents) if fit_parents is not None else None,
         "evaluation_parents": sorted(test_parents) if test_parents is not None else None,
@@ -215,6 +293,18 @@ def trace_record(path, case_id, arm, policy):
     if len(rows) != 1:
         raise ValueError("Each checkpoint must have exactly one executed trace for the selected case and arm")
     return rows[0]
+
+
+def material_destinations(scan):
+    """Extract only executed contact destinations in wrapped (theta, h)."""
+    result = []
+    for frame in scan.get("physical_actions", ()):
+        material = np.asarray(frame.get("material", ()), dtype=float).ravel()
+        if len(material) < 2 or not np.isfinite(material[:2]).all():
+            continue
+        theta = (float(material[1]) + 180.) % 360. - 180.
+        result.append((theta, float(material[0]), frame))
+    return result
 
 
 def plot_trace(args):
@@ -276,6 +366,42 @@ def plot_trace(args):
     figure.savefig(args.out_dir / "acquisition_traces.png", dpi=190)
     plt.close(figure)
 
+    # Keep the original 3-D trace artifact above.  This companion view uses
+    # only the executed destination material coordinates, never intermediate
+    # path samples, and wraps theta to a stable [-180, 180) degree axis.
+    projection = plt.figure(figsize=(11, 4.8), layout="constrained")
+    destination_rows = [material_destinations(scan) for scan in traces]
+    h_values = np.asarray([row[1] for rows in destination_rows for row in rows], dtype=float)
+    h_limits = None
+    if len(h_values):
+        margin = max(1., .05 * np.ptp(h_values))
+        h_limits = (float(h_values.min() - margin), float(h_values.max() + margin))
+    for column, (title, rows) in enumerate(zip((args.before_label, args.after_label), destination_rows)):
+        axis = projection.add_subplot(1, 2, column + 1)
+        if rows:
+            theta = np.asarray([row[0] for row in rows])
+            height = np.asarray([row[1] for row in rows])
+            # Split at the wrap seam rather than drawing across the leg.
+            for segment in np.split(np.arange(len(theta)), np.flatnonzero(np.abs(np.diff(theta)) > 180.) + 1):
+                axis.plot(theta[segment], height[segment], color="#8b98a8", linewidth=1., alpha=.65, zorder=1)
+            for step, (angle, h, frame) in enumerate(rows, 1):
+                color = colors.get(frame.get("action"), "#596579")
+                axis.scatter(angle, h, color=color, s=34,
+                             marker="x" if frame.get("bone_shadow", False) else "o", zorder=2)
+                axis.annotate(f"{step}: {frame.get('action', '?')}", (angle, h), xytext=(4, 3),
+                              textcoords="offset points", fontsize=7)
+        else:
+            axis.text(.5, .5, "No actual contact destinations", ha="center", va="center",
+                      transform=axis.transAxes)
+        axis.set(xlim=(-180., 180.), xlabel="theta (degrees, wrapped [-180, 180))",
+                 ylabel="h (mm)", title=title)
+        if h_limits is not None:
+            axis.set_ylim(*h_limits)
+        axis.grid(alpha=.2)
+    projection.suptitle(f"{case.task} / {args.arm} / actual SMPL-X contact destinations")
+    projection.savefig(args.out_dir / "material_projection.png", dpi=190)
+    plt.close(projection)
+
 
 def plot_policy_actions(args):
     import matplotlib.pyplot as plt
@@ -313,6 +439,9 @@ def main():
     embedding.add_argument("--fit", nargs="+", type=Path, required=True)
     embedding.add_argument("--eval", nargs="+", type=Path, required=True)
     embedding.add_argument("--policy", default="student")
+    embedding.add_argument("--color", choices=("task-arm", "action", "entropy", "bone-shadow"),
+                           default="task-arm",
+                           help="Student panel coloring; bone-shadow requires export_probes metadata and marks old archives unavailable")
     embedding.add_argument("--seed", type=int, default=71239)
     embedding.add_argument("--max-fit", type=int, default=600)
     embedding.add_argument("--out-dir", type=Path, required=True)

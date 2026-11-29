@@ -13,8 +13,8 @@ from .capture import development_partitions
 from .policy_analysis import (Direct, FixedReview, digest, evaluate, export_probes, fit_mpc, gate, require_teacher_gate,
                               save_mpc, write_json)
 from .policy_env import ACTIONS, REPEAT, Budget, SurfaceSource, JUNCTION_FILE, as_numpy
-from .policy_learning import (Actor, Critic, ExpertPolicy, NeuralPolicy, Teacher, checkpoint, fit_teacher_batch,
-                              load_models, run_episode)
+from .policy_learning import (Actor, Critic, ExpertPolicy, NeuralPolicy, PublicCritic, Replay, Teacher, checkpoint,
+                              fit_teacher_batch, load_models, run_episode)
 from .reader import load_frozen_reader
 
 
@@ -87,12 +87,19 @@ def fit(args, *, stage):
     mpc_path = args.out / "belief_mpc.pt"
     save_mpc(mpc_path, mpc, reader, budget)
     value = Critic(*projected.dimensions).to(args.device)
-    public_q = Actor(*projected.dimensions).to(args.device)
+    public_q = PublicCritic(*projected.dimensions).to(args.device)
     optimizers = (torch.optim.AdamW(projected.parameters(), lr=.0004),
                   torch.optim.AdamW(teacher.parameters(), lr=.0004),
                   torch.optim.AdamW(value.parameters(), lr=.0008),
                   torch.optim.AdamW(public_q.parameters(), lr=.0005))
     actor, expert = NeuralPolicy(projected), ExpertPolicy(teacher)
+    # Retain only executed public steps strictly after the privileged
+    # intervention.  This prevents hidden teacher actions from contaminating
+    # public Q/V returns while bounding replay growth independently of fresh
+    # PPO batches.
+    public_continuation_replay = Replay(
+        source="teacher_online", capacity=args.public_continuation_capacity,
+        step_filter=lambda step: step.public_continuation)
     curve = []
     checkpoints = {}
     saved_steps = {0, args.iterations // 2, args.iterations}
@@ -115,7 +122,6 @@ def fit(args, *, stage):
         if start == stop:
             raise ValueError("At least one independent training episode is needed per teacher iteration")
         batch = []
-        public_continuation = []
         for case in train[start:stop]:
             public_mix = bool(stage == 3 or rng.random() < .5) and rng.random() < .65
             env = source.start(case, reader, budget, cue=rng.random() < cue_probability)
@@ -123,12 +129,11 @@ def fit(args, *, stage):
                                 a2d_public_rollin=public_mix, privileged_dropout=dropout)
             batch.append(trial)
             if public_mix:
-                public_continuation.append(trial)
+                public_continuation_replay.append(trial)
         samples = transitions(batch)
-        continuation = transitions(public_continuation)
         log = dict(iteration=iteration + 1, p_cue=cue_probability, privilege_dropout=dropout,
                    a2d_kl_weight=kl_weight, offered=len(batch), transitions=len(samples),
-                   public_continuation_transitions=len(continuation),
+                   public_continuation_transitions=public_continuation_replay.transition_count,
                    privileged_decisions=sum(e.steps[t].disclosed for e, t in samples),
                    base_return=float(np.mean([e.result["base_return"] for e in batch])),
                    shaped_return=float(np.mean([e.result["shaped_return"] for e in batch])),
@@ -139,9 +144,8 @@ def fit(args, *, stage):
             if not samples:
                 break
             draw = [samples[i] for i in rng.integers(len(samples), size=args.batch_size)]
-            public_draw = None
-            if continuation:
-                public_draw = [continuation[i] for i in rng.integers(len(continuation), size=args.batch_size)]
+            public_draw = (public_continuation_replay.sample(rng, args.batch_size)
+                           if public_continuation_replay.transition_count else None)
             metrics.append(fit_teacher_batch(
                 projected, teacher, value, public_q, optimizers, draw, device=args.device,
                 a2d_weight=kl_weight, entropy_weight=.015 - .013 * progress, public_continuation=public_draw))
@@ -375,6 +379,7 @@ def main():
         parser.add_argument("--eval-every", type=int, default=6)
         parser.add_argument("--updates", type=int, default=12)
         parser.add_argument("--batch-size", type=int, default=48)
+        parser.add_argument("--public-continuation-capacity", type=int, default=750)
     feedback = commands.add_parser("collect")
     common(feedback)
     feedback.add_argument("--previous", type=Path, required=True)
@@ -382,7 +387,8 @@ def main():
     args = cli.parse_args()
     if args.seed < 0 or any(getattr(args, key, 1) < 1 for key in
                             ("iterations", "cases_per_parent", "mpc_cases_per_parent", "tune_per_parent",
-                             "mpc_epochs", "eval_every", "updates", "batch_size")):
+                             "mpc_epochs", "eval_every", "updates", "batch_size",
+                             "public_continuation_capacity")):
         cli.error("Choose nonnegative seed and positive acquisition and update counts")
     if args.command == "collect":
         collect(args)

@@ -14,6 +14,8 @@ from .policy_env import ACTIONS, ACTION_VECTORS, MAX_STEPS, PRIV_DIM, STOP, acti
 
 ACTION_COUNT = len(ACTIONS)
 WIDTH = 96
+DEFAULT_EXPECTILE = .7
+ADVANTAGE_STD_FLOOR = .25
 
 
 def tensor(value, device):
@@ -94,6 +96,28 @@ class Critic(nn.Module):
         return self.values(features), self.v(features).squeeze(-1)
 
 
+class PublicCritic(nn.Module):
+    """A public-history Q/V model with no privileged input or parameters."""
+
+    def __init__(self, common_dim, token_dim, width=WIDTH):
+        super().__init__()
+        self.history = HistoryEncoder(common_dim, token_dim, width)
+        self.values = nn.Sequential(nn.Linear(width, width), nn.LayerNorm(width),
+                                    nn.SiLU(), nn.Linear(width, ACTION_COUNT))
+        self.v = nn.Sequential(nn.Linear(width, width), nn.LayerNorm(width),
+                               nn.SiLU(), nn.Linear(width, 1))
+        self.dimensions = (common_dim, token_dim, width)
+
+    def forward(self, common, hypothesis, represented):
+        history = self.history(common, hypothesis, represented)
+        return self.values(history), self.v(history).squeeze(-1)
+
+
+# A descriptive alias keeps call sites readable when the model is used only as
+# the public continuation Q estimator.
+PublicQ = PublicCritic
+
+
 @dataclass
 class Step:
     observation: object
@@ -103,6 +127,7 @@ class Step:
     log_probability: float
     teacher_decision: bool
     disclosed: bool
+    public_continuation: bool = False
 
 
 @dataclass
@@ -171,16 +196,22 @@ class ExpertPolicy:
 
 def run_episode(env, actor, rng, *, source, expert=None, a2d_public_rollin=False, privileged_dropout=0., stochastic=True):
     history, steps = [], []
-    # A single privileged intervention creates a real return under the public
-    # policy before and after it. Other teacher episodes train the full teacher.
+    # A single privileged intervention can seed a post-intervention public
+    # continuation. Other teacher episodes train the full teacher.
     intervention = min(MAX_STEPS - 1, int(rng.geometric(.25)) - 1) if a2d_public_rollin else -1
+    intervention_seen = False
     while not env.done:
         state = env.observe()
         privilege = env.privilege()
         history.append(state)
         teacher_decision = expert is not None and (not a2d_public_rollin or len(steps) == intervention)
         disclosed = bool(teacher_decision and rng.random() >= privileged_dropout)
+        # Only steps strictly after the privileged intervention are public
+        # continuations.  Their future return therefore contains no hidden
+        # intervention, making the public Q/V replay portable and supported.
+        public_continuation = bool(a2d_public_rollin and intervention_seen and not teacher_decision)
         if teacher_decision:
+            intervention_seen = True
             probabilities, _ = expert.output(history, privilege, disclosed)
         else:
             probabilities, _ = actor.output(history)
@@ -189,7 +220,7 @@ def run_episode(env, actor, rng, *, source, expert=None, a2d_public_rollin=False
         action = int(rng.choice(ACTION_COUNT, p=probabilities)) if stochastic else int(np.argmax(probabilities))
         reward = env.step(action)
         steps.append(Step(state, privilege, action, reward, math.log(max(probabilities[action], 1.e-12)),
-                          teacher_decision, disclosed))
+                          teacher_decision, disclosed, public_continuation))
     result = env.state_record()
     result["base_return"] = float(sum(step.reward.base for step in steps))
     result["shaped_return"] = float(sum(step.reward.total for step in steps))
@@ -198,13 +229,23 @@ def run_episode(env, actor, rng, *, source, expert=None, a2d_public_rollin=False
 
 
 class Replay:
-    def __init__(self, episodes=(), *, source, capacity=None):
+    def __init__(self, episodes=(), *, source, capacity=None, step_filter=None):
         self.source = source
         self.capacity = capacity
+        self.step_filter = step_filter
         self.episodes = []
         self.keys = set()
         for episode in episodes:
             self.append(episode)
+
+    def eligible_indices(self, episode):
+        if self.step_filter is None:
+            return list(range(len(episode.steps)))
+        return [index for index, step in enumerate(episode.steps) if self.step_filter(step)]
+
+    @property
+    def transition_count(self):
+        return sum(len(self.eligible_indices(episode)) for episode in self.episodes)
 
     def append(self, episode):
         if episode.source != self.source:
@@ -213,17 +254,18 @@ class Replay:
         if key in self.keys:
             raise ValueError("An acquisition tape was reused in the replay bank")
         self.keys.add(key)
-        if episode.steps:
+        if episode.steps and (self.step_filter is None or self.eligible_indices(episode)):
             self.episodes.append(episode)
             if self.capacity is not None and len(self.episodes) > self.capacity:
                 self.episodes.pop(0)
 
     def sample(self, rng, n):
-        counts = np.asarray([len(e.steps) for e in self.episodes], dtype=int)
+        eligible = [self.eligible_indices(episode) for episode in self.episodes]
+        counts = np.asarray([len(indices) for indices in eligible], dtype=int)
         if not len(counts):
             raise ValueError(f"Empty {self.source} replay after attempted acquisitions")
         episodes = rng.choice(len(counts), n, p=counts / counts.sum())
-        return [(self.episodes[i], int(rng.integers(counts[i]))) for i in episodes]
+        return [(self.episodes[i], int(eligible[i][rng.integers(counts[i])])) for i in episodes]
 
 
 def pack(transitions, device):
@@ -268,6 +310,29 @@ def kl_divergence(first, second):
     return (log_first.exp() * (log_first - log_second)).sum(-1)
 
 
+def expectile_loss(value, target, expectile=DEFAULT_EXPECTILE):
+    """IQL expectile regression, with a detached target supplied by callers."""
+    error = target - value
+    weight = torch.where(error >= 0., expectile, 1. - expectile)
+    return (weight * error.square()).mean()
+
+
+def conservative_executed_q(q_ensemble, actions):
+    """Conservative ensemble Q restricted to the executed action per row."""
+    if q_ensemble.ndim != 3:
+        raise ValueError("q_ensemble must have shape [ensemble, batch, action]")
+    gather_index = actions[None, :, None].expand(q_ensemble.shape[0], -1, 1)
+    selected = q_ensemble.gather(-1, gather_index).squeeze(-1)
+    return selected.amin(0)
+
+
+def smdp_bootstrap_target(reward, gamma, terminal, next_v):
+    """Semi-MDP target using the logged duration discount and terminal mask."""
+    terminal = terminal.bool()
+    # torch.where avoids 0 * inf/NaN contaminating a terminal target.
+    return torch.where(terminal, reward, reward + gamma * next_v)
+
+
 def clip_step(loss, optimizer, model):
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
@@ -282,43 +347,87 @@ def fit_teacher_batch(projected, expert, critic, projected_q, optimizers, record
     advantage_critic = critic(*inputs, privilege)[1][rows, times]
     clip_step(F.smooth_l1_loss(advantage_critic, future), opt_v, critic)
     advantage = future - advantage_critic.detach()
-    advantage = (advantage - advantage.mean()) / advantage.std(unbiased=False).clamp_min(.25)
+    advantage = (advantage - advantage.mean()) / advantage.std(unbiased=False).clamp_min(ADVANTAGE_STD_FLOOR)
     teach, _ = expert(*inputs, privilege, disclosed)
     teach = masked_logits(teach[rows, times], legal[rows, times])
     public, _ = projected(*inputs)
     public = masked_logits(public[rows, times], legal[rows, times])
-    distribution = torch.distributions.Categorical(logits=teach)
     teach_kl = kl_divergence(teach, public.detach())
     distill = kl_divergence(teach.detach(), public)
     batch = torch.arange(len(rows), device=device)
-    ratio = torch.exp(distribution.log_prob(actions) - old)
-    active = expert_mask.to(torch.float32)
-    actor_loss = -(active * torch.min(ratio * advantage, ratio.clamp(.8, 1.2) * advantage)).sum() / active.sum().clamp_min(1.)
-    # The public action-value regression is trained only from real public
-    # roll-in/continuation returns. Its estimate marginalizes hidden state with
-    # a public history encoder, before providing a teacher update.
-    public_q, _ = projected_q(*inputs)
-    public_q = public_q[rows, times]
+
+    # The PPO surrogate is deliberately restricted to fresh expert decisions.
+    # Selecting before exponentiation avoids 0 * inf from masked public rows.
+    active = expert_mask.bool()
+    if active.any():
+        expert_distribution = torch.distributions.Categorical(logits=teach[active])
+        ratio = torch.exp(expert_distribution.log_prob(actions[active]) - old[active])
+        expert_advantage = advantage[active]
+        actor_loss = -torch.min(ratio * expert_advantage,
+                                ratio.clamp(.8, 1.2) * expert_advantage).mean()
+        teacher_entropy = expert_distribution.entropy().mean()
+    else:
+        actor_loss = teach.sum() * 0.
+        teacher_entropy = teach.sum() * 0.
+
+    # Public continuation Q/V is trained only on executed public actions.  The
+    # V head is action-independent and has no privileged input.
     a2d_loss = teach.sum() * 0.
-    if public_continuation is not None:
+    public_q_loss = teach.sum() * 0.
+    public_v_loss = teach.sum() * 0.
+    public_advantage = teach.sum() * 0.
+    public_advantage_std = teach.sum() * 0.
+    public_behavior_ratio = teach.sum() * 0.
+    if public_continuation:
         public_batch = pack(public_continuation, device)
-        p_inputs, _, _, _, p_actions, _, _, _, _, _, p_future, p_rows, p_times = public_batch
-        p_q, _ = projected_q(*p_inputs)
-        p_selected = p_q[p_rows, p_times, p_actions]
-        clip_step(F.smooth_l1_loss(p_selected, p_future), opt_public_q, projected_q)
-        a2d_loss = -(teach.softmax(-1) * public_q.detach()).sum(-1).mean()
-    teacher_loss = actor_loss + a2d_weight * (teach_kl.mean() + a2d_loss) - entropy_weight * distribution.entropy().mean()
+        p_inputs, p_legal, p_privilege, p_disclosed, p_actions, _, _, _, p_old, _, p_future, p_rows, p_times = public_batch
+        p_q_all, p_v_all = projected_q(*p_inputs)
+        p_q = p_q_all[p_rows, p_times]
+        p_v = p_v_all[p_rows, p_times]
+        p_selected = p_q.gather(-1, p_actions[:, None]).squeeze(-1)
+        public_q_loss = F.smooth_l1_loss(p_selected, p_future)
+        public_v_loss = F.smooth_l1_loss(p_v, p_future)
+        clip_step(public_q_loss + public_v_loss, opt_public_q, projected_q)
+
+        # Detached normalized public advantages make the teacher improvement
+        # estimate portable across stale replay entries.  Every estimate is
+        # supported by a logged public action and its behavior probability.
+        public_advantage = p_selected.detach() - p_v.detach()
+        public_advantage = public_advantage - public_advantage.mean()
+        public_advantage_std = public_advantage.std(unbiased=False).clamp_min(ADVANTAGE_STD_FLOOR)
+        public_advantage = public_advantage / public_advantage_std
+        # Public behavior remains undisclosed, but the privileged teacher is
+        # evaluated counterfactually with its current-step disclosure so its
+        # improvement estimate can use the expert residual.  The public Q/V
+        # model above still receives no privilege.
+        p_teacher_disclosed = torch.ones_like(p_disclosed, dtype=torch.bool)
+        p_teacher_all, _ = expert(*p_inputs, p_privilege, p_teacher_disclosed)
+        p_teacher = masked_logits(p_teacher_all[p_rows, p_times], p_legal[p_rows, p_times])
+        p_log_probability = p_teacher.log_softmax(-1).gather(-1, p_actions[:, None]).squeeze(-1)
+        public_behavior_ratio = torch.exp((p_log_probability - p_old).clamp(-20., 20.))
+        # Sign-aware clipped importance weighting prevents stale public replay
+        # from becoming an unsupported optimistic all-action estimate.
+        importance = public_behavior_ratio * public_advantage.detach()
+        clipped_importance = public_behavior_ratio.clamp(.8, 1.2) * public_advantage.detach()
+        a2d_loss = -torch.minimum(importance, clipped_importance).mean()
+
+    teacher_loss = actor_loss + a2d_weight * (teach_kl.mean() + a2d_loss) - entropy_weight * teacher_entropy
     clip_step(teacher_loss, opt_teacher, expert)
     log_public = public.log_softmax(-1)
-    actor_public = ~expert_mask
+    actor_public = ~active
     projected_loss = distill.mean()
     if actor_public.any():
         projected_loss -= (advantage[actor_public] * log_public[batch[actor_public], actions[actor_public]]).mean() * .25
     clip_step(projected_loss, opt_public, projected)
     explained = 1. - (future - advantage_critic.detach()).var(unbiased=False) / future.var(unbiased=False).clamp_min(1.e-6)
     return dict(teacher_objective=float(teacher_loss.detach()), teacher_projection_kl=float(teach_kl.mean().detach()),
-                projected_loss=float(projected_loss.detach()), teacher_entropy=float(distribution.entropy().mean().detach()),
-                critic_explained_variance=float(explained.detach()), public_continuation_objective=float(a2d_loss.detach()))
+                projected_loss=float(projected_loss.detach()), teacher_entropy=float(teacher_entropy.detach()),
+                critic_explained_variance=float(explained.detach()), public_continuation_objective=float(a2d_loss.detach()),
+                public_continuation_q_loss=float(public_q_loss.detach()),
+                public_continuation_v_loss=float(public_v_loss.detach()),
+                public_continuation_advantage_mean=float(public_advantage.mean().detach()),
+                public_continuation_advantage_std=float(public_advantage_std.detach()),
+                public_behavior_ratio=float(public_behavior_ratio.mean().detach()))
 
 
 def polyak(target, network, amount=.008):
@@ -327,40 +436,63 @@ def polyak(target, network, amount=.008):
             slow.lerp_(current, amount)
 
 
-def aawr_batch(actor, critics, targets, opt_actor, opt_critics, records, *, device, beta=.35, max_weight=20., warm=False):
+def aawr_batch(actor, critics, targets, opt_actor, opt_critics, records, *, device, beta=.35,
+               max_weight=20., warm=False, expectile=DEFAULT_EXPECTILE):
     inputs, legal, privilege, _, action, reward, gamma, terminal, _, _, future, rows, times = pack(records, device)
     next_t = torch.minimum(times + 1, torch.full_like(times, legal.shape[1] - 1))
-    q_values = []
     regressions = []
+
+    # Target Q is conservative and detached.  It is gathered at the executed
+    # action only; unexecuted legal-action values never enter V or AAWR.
     with torch.no_grad():
-        next_logits = masked_logits(actor(*inputs)[0][rows, next_t], legal[rows, next_t])
-        next_policy = next_logits.softmax(-1)
-        next_q = torch.stack([target(*inputs, privilege)[0][rows, next_t] for target in targets]).amin(0)
-        q_target = future if warm else reward + (~terminal) * gamma * (next_policy * next_q).sum(-1)
+        target_q_ensemble = torch.stack([
+            target(*inputs, privilege)[0][rows, times] for target in targets
+        ])
+        target_q = conservative_executed_q(target_q_ensemble, action)
+        next_v = torch.stack([
+            target(*inputs, privilege)[1][rows, next_t] for target in targets
+        ]).mean(0)
+        q_target = future if warm else smdp_bootstrap_target(reward, gamma, terminal, next_v)
+
+    # Each critic has an independent history encoder.  Q regression is on the
+    # executed action and V follows IQL expectile regression toward detached
+    # conservative target Q(a).
     for critic, optimizer in zip(critics, opt_critics):
         all_q, all_value = critic(*inputs, privilege)
         q, v = all_q[rows, times], all_value[rows, times]
-        with torch.no_grad():
-            public = masked_logits(actor(*inputs)[0][rows, times], legal[rows, times]).softmax(-1)
-            v_target = (q.detach() * public).sum(-1)
         chosen_q = q.gather(-1, action[:, None]).squeeze(-1)
-        loss = F.smooth_l1_loss(chosen_q, q_target) + .5 * F.smooth_l1_loss(v, v_target)
+        loss_q = F.smooth_l1_loss(chosen_q, q_target)
+        loss_v = expectile_loss(v, target_q, expectile)
+        loss = loss_q + .5 * loss_v
         clip_step(loss, optimizer, critic)
         regressions.append(float(loss.detach()))
-        q_values.append((chosen_q.detach(), v.detach()))
+
+    # Use the lagged conservative Q(a) with the current action-independent V
+    # only through detached weights.  This is the IQL advantage sign: positive
+    # Q-V raises the probability of the executed action.
     with torch.no_grad():
-        conservative = torch.stack([q for q, _ in q_values]).amin(0)
-        value = torch.stack([v for _, v in q_values]).mean(0)
-        weights = ((conservative - value) / beta).clamp(min=-20., max=math.log(max_weight)).exp()
+        current_v = torch.stack([
+            critic(*inputs, privilege)[1][rows, times] for critic in critics
+        ]).mean(0)
+        advantage = target_q - current_v
+        weights = (advantage / beta).clamp(min=-20., max=math.log(max_weight)).exp()
     logits = masked_logits(actor(*inputs)[0][rows, times], legal[rows, times])
-    supervised = -(weights * logits.log_softmax(-1)[rows, action]).mean()
+    selected_log_probability = logits.log_softmax(-1).gather(-1, action[:, None]).squeeze(-1)
+    supervised = -(weights * selected_log_probability).mean()
     clip_step(supervised, opt_actor, actor)
     for target, critic in zip(targets, critics):
         polyak(target, critic)
-    explained = 1. - (q_target - conservative).var(unbiased=False) / q_target.var(unbiased=False).clamp_min(1.e-6)
+    explained = 1. - (q_target - target_q).var(unbiased=False) / q_target.var(unbiased=False).clamp_min(1.e-6)
     return dict(actor_aawr_loss=float(supervised.detach()), critic_loss=float(np.mean(regressions)),
                 critic_explained_variance=float(explained), mean_aawr_weight=float(weights.mean()),
-                actor_entropy=float(torch.distributions.Categorical(logits=logits).entropy().mean().detach()))
+                actor_entropy=float(torch.distributions.Categorical(logits=logits).entropy().mean().detach()),
+                target_q_mean=float(target_q.mean()), target_q_std=float(target_q.std(unbiased=False)),
+                next_v_mean=float(next_v.mean()), q_target_mean=float(q_target.mean()),
+                q_target_std=float(q_target.std(unbiased=False)),
+                expectile=float(expectile), expectile_loss=float(loss_v.detach()),
+                expectile_positive_fraction=float((target_q >= current_v).to(torch.float32).mean()),
+                advantage_mean=float(advantage.mean()), advantage_std=float(advantage.std(unbiased=False)),
+                positive_advantage_fraction=float((advantage > 0.).to(torch.float32).mean()))
 
 
 def checkpoint(path, actor, reader, budget, *, expert=None, **metadata):

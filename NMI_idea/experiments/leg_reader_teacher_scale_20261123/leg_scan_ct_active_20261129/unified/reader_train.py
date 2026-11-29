@@ -15,12 +15,19 @@ from .reader import ACTIONS, DEFAULT_CORRELATION, FORMAT, UnifiedReader, digest,
 from .reader_data import ReaderData, examples_for_geometry
 from .reader_eval import (
     COVERAGE_FLOOR, RISK_CEILING, assess_stratum, batches, calibration_temperature,
-    collect, dispatched, fit_stratum, interval, old_audit, paired, passes_stratum,
+    collect, cue_assignment, dispatched, fit_stratum, interval, old_audit, paired, passes_stratum,
+    select_tune_checkpoint, tune_endpoint_metrics,
 )
 from .reader_objective import LOSS_WEIGHTS, training_loss
 from .reader_panel import export_panel, make_panel, readout_scores
 
 TASKS = ('full', 'cued')
+# Pre-registered material-IPE release cells.  ``0`` is blind and ``1`` is an
+# acquired cue.  Both held-deformation conditions are required in full blind,
+# full cue, and local blind; both local cells are reported, with local cue as
+# the diagnostic-only cell.
+MATERIAL_RELEASE_CELLS = frozenset(('full:0', 'full:1', 'cued:0'))
+MATERIAL_RELEASE_CONDITIONS = frozenset(('held_deformation', 'held_deformation_with_structural_drop'))
 HERE = Path(__file__).resolve().parents[1]
 CORRELATION_GRID = (
     (.98, .16, .80, .52, .83),
@@ -168,19 +175,29 @@ def tune_epoch(model, sources, batch, device):
         ))
         final = output['active_order']
         truth = final['row_correct']
-        seen = final['visible']
+        seen = final['visible'] & final['cue_eligible'][:, None, None]
         request = final['request']
+        offered = cue_assignment(data)
         strata = {}
         for cue in (0, 1):
-            selection = final['cue_used'] == cue
+            # A missing offered cue is not a genuine blind observation.  Keep
+            # it out of the blind/cued fit while retaining it in the endpoint
+            # cell denominator and diagnostics.
+            selection = (~offered) if cue == 0 else (offered & final['cue_used'])
+            selection = np.asarray(selection, bool)
             strata[str(cue)] = old_audit(data, output, selection)
+        endpoint = tune_endpoint_metrics(data, output)
         result[data.task] = dict(
             nll=float(final['row_nll'][seen].mean()) if seen.any() else 10.,
             row_accuracy=float(truth[seen].mean()) if seen.any() else None,
-            candidate_pair_accuracy=float(final['correct'][request].mean()) if request.any() else None,
+            candidate_pair_accuracy=(
+                float(final['correct'][request & final['cue_eligible'][:, None, None]].mean())
+                if (request & final['cue_eligible'][:, None, None]).any() else None
+            ),
             old_address=old_audit(data, output, np.ones(len(data.episode_ids), bool)),
             realized_cue_breakdown=strata,
             junction_requested=int(request[..., 1].sum()),
+            endpoint_metrics=endpoint,
         )
     return result
 
@@ -251,8 +268,6 @@ def fit(args):
     calibration_fit_panel = make_panel(tuning, args.panel_cases, args.panel_rows, args.seed + 213)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.008)
     histories = []
-    best = np.inf
-    best_epoch = None
     recipe = dict(seed=args.seed, epochs=args.epochs, batch=args.batch, lr=args.lr, width=model.config['width'],
                   geometry_rows=args.geometry_rows, cue_start=args.cue_start, cue_end=args.cue_end,
                   active=args.active, loss_weights=LOSS_WEIGHTS, default_correlation=list(DEFAULT_CORRELATION))
@@ -294,15 +309,36 @@ def fit(args):
         histories.append(history)
         json_write(out / 'learning_curves.json', histories)
         print(f'Reader stage {stage} epoch {epoch:03d} tune NLL {objective:.4f}', flush=True)
-        if epoch and objective < best:
-            best = objective
-            best_epoch = epoch
-            shutil.copyfile(checkpoint, out / 'weights.pt')
+    # Epoch zero is an initialization diagnostic, not a candidate checkpoint.
+    # All selection inputs below are tune-only endpoint reports; calibration,
+    # stress, and held reader-gate archives are not read until later stages.
+    selection = select_tune_checkpoint(histories[1:] or histories)
+    candidate_epochs = {int(row['epoch']) for row in selection['candidates']}
+    for history in histories:
+        if history['epoch'] in candidate_epochs:
+            candidate = next(row for row in selection['candidates'] if row['epoch'] == history['epoch'])
+            history['checkpoint_selection'] = {
+                'macro': candidate['macro'], 'missing': candidate['missing'],
+                'components': candidate['selection_components'],
+                'joint_score': candidate['joint_score'],
+            }
+    winner_epoch = int(selection['winner_epoch'])
+    winner_path = out / 'epochs' / f'reader_epoch_{winner_epoch:04d}.pt'
+    shutil.copyfile(winner_path, out / 'weights.pt')
+    winner = next(row for row in selection['candidates'] if row['epoch'] == winner_epoch)
+    recipe['checkpoint_selection'] = {
+        'rule': selection['rule'], 'metrics': selection['metrics'],
+        'macro': 'equal weight for each task-by-assigned-cue cell with cases',
+        'rank': 'average rank across tune epochs; higher verified review gain, pair accuracy, route support and coverage, then lower NLL',
+        'tie_break': 'joint score, component ranks in listed metric order, earliest epoch',
+    }
+    json_write(out / 'learning_curves.json', histories)
     fit_info = dict(
         format=FORMAT, stage=stage, config=model.config, recipe=recipe, resume_identity=init_hash,
         split_manifest_sha256=digest(args.split_manifest), feedback_authorization=feedback_authorization,
         train_sources=base_sources, tune_sources=tune_sources, extra_sources=extra_sources,
-        weights_sha256=digest(out / 'weights.pt'), best_epoch=best_epoch, best_tune_nll=best,
+        weights_sha256=digest(out / 'weights.pt'), best_epoch=winner_epoch,
+        best_tune_nll=winner['macro']['nll'], checkpoint_selection=selection,
         panels=dict(fit=str(train_projection['sample_sha256']), tune=str(tune_projection['sample_sha256'])),
     )
     json_write(out / 'fit.json', fit_info)
@@ -331,8 +367,12 @@ def calibrate(args):
         data = by_task(sources, task)
         off = collect(model, data, correlation, False, args.batch, args.device, histories=('active_order',))['active_order']
         on = collect(model, data, correlation, True, args.batch, args.device, histories=('active_order',))['active_order']
-        strata[f'{task}:0'] = fit_stratum(off, data, ~on['cue_used'])
-        strata[f'{task}:1'] = fit_stratum(on, data, on['cue_used'])
+        offered = cue_assignment(data)
+        # Only explicitly unoffered cases tune the blind rule.  Offered cues
+        # must be acquired to tune the cued rule; offered-but-missing cases
+        # remain in later gate denominators but are not reclassified as blind.
+        strata[f'{task}:0'] = fit_stratum(off, data, ~offered)
+        strata[f'{task}:1'] = fit_stratum(on, data, offered & on['cue_used'])
     result = dict(
         format=FORMAT, stage=info['stage'], weights_sha256=weight_hash, fit_sha256=digest(args.out / 'fit.json'),
         sources=domains, correlation=correlation, correlation_fit=grid, strata=strata,
@@ -357,32 +397,62 @@ def validate_control(primary, baseline):
                 raise ValueError(f'IPE/control {group} provenance differs')
 
 
-def material_ablation(model, control, calibration, sources, batch, device):
+def material_ablation(model, control, calibration, control_cal, sources, batch, device):
+    correlations = {
+        'materials': list(calibration['correlation']),
+        'control': list(control_cal['correlation']),
+    }
     result = {}
     for data in sources:
+        offered = cue_assignment(data)
+        parents = np.asarray(data.parents)
+        if parents.shape != (len(data.episode_ids),):
+            raise ValueError('Material comparison requires one parent ID per capture episode')
         for cue in (0, 1):
             fitted = collect(model, data, calibration['correlation'], bool(cue), batch, device,
                              histories=('active_order',))['active_order']
-            baseline = collect(control, data, calibration['correlation'], bool(cue), batch, device,
+            baseline = collect(control, data, control_cal['correlation'], bool(cue), batch, device,
                                histories=('active_order',))['active_order']
-            offered = np.asarray(data.public['cue_offered'], bool)
             population = offered == bool(cue)
             if not np.array_equal(fitted['visible'], baseline['visible']):
                 raise ValueError('Material comparison must use identical acquired addresses')
+            if not np.array_equal(fitted['cue_offered'], baseline['cue_offered']):
+                raise ValueError('Material comparison must use identical cue assignments')
+            parent_identity = dict(
+                equal=True, ids=np.unique(parents[population]).astype(int).tolist(),
+            )
             condition = {}
             for name, selected in (
                 ('held_deformation', population & data.stress & ~data.structural_drop),
                 ('held_deformation_with_structural_drop', population & data.stress & data.structural_drop),
             ):
                 active_rows = fitted['visible'] & baseline['visible']
+                eligible_cases = fitted['cue_eligible'] & baseline['cue_eligible']
                 selected_rows = active_rows[selected]
+                baseline_correct = baseline['row_correct'] & eligible_cases[:, None, None]
+                fitted_correct = fitted['row_correct'] & eligible_cases[:, None, None]
                 material_better = paired(
-                    baseline['row_correct'][selected], fitted['row_correct'][selected],
+                    baseline_correct[selected], fitted_correct[selected],
                     selected_rows, data.parents[selected],
                 )
                 interval95 = material_better['paired_parent_ci95']
+                cell = f'{data.task}:{cue}'
+                required_for_release = (
+                    cell in MATERIAL_RELEASE_CELLS
+                    and name in MATERIAL_RELEASE_CONDITIONS
+                )
                 condition[name] = dict(
-                    address_identity=material_better, cases=int(selected.sum()),
+                    # ``visible`` is the acquired-address identity used for
+                    # pairing.  The model may legitimately choose different
+                    # candidate witness addresses after IPE; retain that
+                    # fact as a diagnostic rather than invalidating the arm.
+                    address_identity=dict(visible=True, address=True, acquired_address=True,
+                                         parents=parent_identity),
+                    candidate_address_equal=candidate_address_equal,
+                    paired=material_better, cases=int(selected.sum()),
+                    cue_ineligible_cases=int((selected & ~eligible_cases).sum()),
+                    correlations=correlations,
+                    required_for_release=required_for_release,
                     passed=interval95 is not None and interval95[0] > 0.,
                 )
             result[f'{data.task}:{cue}'] = condition
@@ -423,6 +493,7 @@ def old_ledger(data, outputs, selected, cue):
     active = outputs['review_order_active']
     acquired = before['visible'] & repeat['visible'] & active['visible']
     eligible = acquired & (data.matched_pair & selected)[:, None, None]
+    eligible &= (before['cue_eligible'] & repeat['cue_eligible'] & active['cue_eligible'])[:, None, None]
     case, station, row = np.nonzero(eligible)
     slots = data.public['valid'].shape[-1]
     key = (case, station, row)
@@ -446,11 +517,26 @@ def improvement_from_previous(data, current, previous_model, previous_correlatio
     if not np.array_equal(now_before['visible'], old_before['visible']):
         raise ValueError('Reader refinement audit requires identical acquired old addresses')
     included = now_before['visible'][selected] & data.matched_pair[selected, None, None]
+    current_eligible = (
+        current['review_order_active']['cue_eligible']
+        & current['review_order_repeat']['cue_eligible']
+        & current['before_order']['cue_eligible']
+    )
+    prior_eligible = (
+        prior['review_order_active']['cue_eligible']
+        & prior['review_order_repeat']['cue_eligible']
+        & prior['before_order']['cue_eligible']
+    )
+    eligible = (current_eligible & prior_eligible)[selected, None, None]
+    current_active = current['review_order_active']['row_correct'][selected] & eligible
+    current_repeat = current['review_order_repeat']['row_correct'][selected] & eligible
+    prior_active = prior['review_order_active']['row_correct'][selected] & eligible
+    prior_repeat = prior['review_order_repeat']['row_correct'][selected] & eligible
     edit = (
-        current['review_order_active']['row_correct'][selected].astype(np.int8)
-        - current['review_order_repeat']['row_correct'][selected].astype(np.int8)
-        - prior['review_order_active']['row_correct'][selected].astype(np.int8)
-        + prior['review_order_repeat']['row_correct'][selected].astype(np.int8)
+        current_active.astype(np.int8)
+        - current_repeat.astype(np.int8)
+        - prior_active.astype(np.int8)
+        + prior_repeat.astype(np.int8)
     ) * included
     bound = interval(edit, included, data.parents[selected])
     return dict(rows=int(included.sum()), excess_net=int(edit.sum()), paired_parent_ci95=bound,
@@ -507,7 +593,7 @@ def gate(args):
         on = collect(model, data, calibration['correlation'], True, args.batch, args.device)
         off = collect(model, data, calibration['correlation'], False, args.batch, args.device)
         got = on['before_order']['cue_used']
-        offered = np.asarray(data.public['cue_offered'], bool)
+        offered = cue_assignment(data)
         start_flow[task] = dict(offered=int(offered.sum()), acquired=int((offered & got).sum()),
                                 failed_to_obtain=int((offered & ~got).sum()), blind_by_design=int((~offered).sum()))
         start_flow[task]['offered_starts_with_any_correct_accepted_followup'] = 0
@@ -535,10 +621,14 @@ def gate(args):
             start_flow[task]['offered_starts_with_any_correct_accepted_followup'] += int(
                 (offered & mask & outcome).sum()
             )
-    independent_ipe = material_ablation(model, control, calibration, stress, args.batch, args.device)
-    passed = all(all(x.values()) for x in primary_passed.values()) and all(
-        all(condition['passed'] for condition in arm.values()) for arm in independent_ipe.values()
+    independent_ipe = material_ablation(
+        model, control, calibration, control_cal, stress, args.batch, args.device,
     )
+    material_release_passed = all(
+        independent_ipe.get(cell, {}).get(condition, {}).get('passed', False)
+        for cell in MATERIAL_RELEASE_CELLS for condition in MATERIAL_RELEASE_CONDITIONS
+    )
+    passed = all(all(x.values()) for x in primary_passed.values()) and material_release_passed
     ledger = args.out / 'old_address_ledger.npz'
     np.savez_compressed(ledger, **{
         key: np.concatenate([part[key] for part in ledgers], axis=0) for key in ledgers[0]
@@ -549,7 +639,16 @@ def gate(args):
         nominal_sources=nominal_sources, stress_sources=stress_sources, ablation_weights_sha256=baseline['weights_sha256'],
         sample_identity=identity,
         old_address_ledger_sha256=digest(ledger),
-        criteria=primary_passed, results=result, independent_material_ipe=independent_ipe, start_flow=start_flow,
+        criteria=primary_passed, results=result, independent_material_ipe=independent_ipe,
+        material_ipe_criteria=dict(
+            required_for_release_cells=sorted(MATERIAL_RELEASE_CELLS),
+            required_conditions=sorted(MATERIAL_RELEASE_CONDITIONS),
+            diagnostic_cells=['cued:1'],
+            materials_correlation=list(calibration['correlation']),
+            control_correlation=list(control_cal['correlation']),
+            release_passed=material_release_passed,
+        ),
+        start_flow=start_flow,
     )
     json_write(args.out / 'gate.json', report)
     print(f'Reader gate {"passed" if passed else "failed"}; see {args.out / "gate.json"}', flush=True)

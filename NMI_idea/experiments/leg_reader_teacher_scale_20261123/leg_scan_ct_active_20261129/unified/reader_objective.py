@@ -11,6 +11,13 @@ LOSS_WEIGHTS = {
     'geodesic': .26, 'cross_case': .07, 'old_address': .45, 'evidential': .24,
 }
 CLASS_WEIGHTS = (1., 2.1, 1., 1.25, 1.65)
+UNIT_EPS = 1.e-6
+
+
+def _safe_unit(value):
+    """Unit vectors with a finite zero-vector derivative."""
+    squared = value.square().sum(-1, keepdim=True)
+    return value * (squared + UNIT_EPS ** 2).rsqrt()
 
 
 def masked_mean(values, support):
@@ -45,6 +52,8 @@ def transport_loss(prediction, semantic):
     labels = semantic.gather(2, prediction.packed_address).reshape(b, n)
     available = prediction.packed_valid.reshape(b, n)
     link_support = prediction.link_support
+    # Keep unavailable edges at a finite floor. The explicit dustbin row and
+    # column then remain a stable fallback even when a packet has no rows.
     real = prediction.link_logits.masked_fill(~link_support, FLOOR)
     dust = torch.zeros_like(available, dtype=real.dtype).masked_fill(~available, FLOOR)
     score = torch.cat((F.pad(real, (0, 0, 0, 1), value=0.),
@@ -74,8 +83,12 @@ def geometry_loss(prediction, data, ids):
             continue
         s, r = torch.as_tensor(address.T, device=prediction.embedding.device, dtype=torch.long)
         visible = prediction.visible[batch, s, r]
-        emb = F.normalize(prediction.embedding[batch, s, r], dim=-1)
-        latent = torch.cdist(emb, emb).square() * .5
+        emb = _safe_unit(prediction.embedding[batch, s, r])
+        # Do not use cdist here: its norm derivative is undefined for
+        # identical/zero pairs. This is the squared unit-embedding distance
+        # (1 - cosine for nonzero unit vectors) and remains finite at zero.
+        difference = emb[:, None, :] - emb[None, :, :]
+        latent = difference.square().sum(-1) * .5
         mm = torch.as_tensor(distance, device=emb.device, dtype=emb.dtype)
         target = 1. - torch.exp(-mm / 55.)
         eye = torch.eye(len(s), dtype=torch.bool, device=s.device)
@@ -90,10 +103,10 @@ def geometry_loss(prediction, data, ids):
 def cross_case_loss(prediction, label):
     # Align the same role across different shape/pose cases, keeping the
     # case-local graph loss responsible for the along-vessel geometry.
-    z = F.normalize(prediction.embedding, dim=-1)
+    z = _safe_unit(prediction.embedding)
     roles = F.one_hot(label.clamp_min(0), 5)[..., :3].to(z) * prediction.visible[..., None]
     counts = roles.sum((1, 2))
-    mean = F.normalize(torch.einsum('bsrw,bsrc->bcw', z, roles), dim=-1)
+    mean = _safe_unit(torch.einsum('bsrw,bsrc->bcw', z, roles))
     cosine = torch.einsum('bcw,adw->bcad', mean, mean)
     other = ~torch.eye(len(mean), device=mean.device, dtype=torch.bool)[:, None, :, None]
     same = torch.eye(3, device=mean.device, dtype=torch.bool)[None, :, None, :]
@@ -171,6 +184,11 @@ def training_loss(model, data, ids, device, cue_mask, correlation):
     geo = geometry_loss(active, data, ids)
     cross = cross_case_loss(active, truth['label'])
     matched = torch.as_tensor(data.matched_pair[ids], device=device)
+    # ReaderData also marks identical no-review rows as matched so they remain
+    # in unconditional scoring. They have no correction event and must not
+    # receive the old-address improvement margin.
+    changed = (histories['review_order_repeat'] != histories['review_order_active']).any((1, 2))
+    paired_changed = matched & changed
     old = role * 0.
     if matched.any():
         before = model(prepared, histories['before_order'], cue_mask=cue_mask, correlation=correlation, stable=True)
@@ -185,7 +203,7 @@ def training_loss(model, data, ids, device, cue_mask, correlation):
         role = .65 * role + .2 * before_role + .15 * evidence_from_review[0]
         select = .8 * select + .2 * before_selected
         evidential = .7 * evidential + .3 * early_evidence
-        old = paired_loss(before, repeat, review, truth['label'], matched)
+        old = paired_loss(before, repeat, review, truth['label'], paired_changed)
     counterpart = data.feedback_partner[ids]
     realized = counterpart >= 0
     if realized.any():

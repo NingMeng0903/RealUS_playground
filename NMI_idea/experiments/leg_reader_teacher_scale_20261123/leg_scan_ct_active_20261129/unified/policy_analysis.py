@@ -353,9 +353,17 @@ def export_probes(path, source, reader, cases, panel, budget, *, seed=58210):
                     action = int(np.argmax(probabilities))
                     plan = episode.plans()[action]
                     material = np.full(3, np.nan) if plan is None else np.asarray(plan.material)
+                    # This is plotting metadata from the latest contact that
+                    # was actually acquired on the physical episode.  It is
+                    # intentionally not fed back into the policy or latent.
+                    physical_log = getattr(episode, "physical_log", ())
+                    latest_log = physical_log[-1] if physical_log else None
+                    bone_shadow = (np.nan if latest_log is None or "bone_shadow" not in latest_log
+                                   else float(bool(latest_log["bone_shadow"])))
                     data.append(dict(state_id=state_id, parent=case.parent, case_key=case.uid, task=case.task,
                                      arm="with_cue" if cue else "without_cue", mode=case.mode, checkpoint=checkpoint,
                                      policy=name, latent=latent, probabilities=probabilities, action=action, material=material,
+                                     action_name=ACTIONS[action].name, bone_shadow=bone_shadow,
                                      has_cue=state.has_cue, site=state.site, remaining_s=budget.seconds - episode.elapsed,
                                      entropy=state.entropy, vacancy=state.vacancy,
                                      expected_information=state.expected_information[action, 0],

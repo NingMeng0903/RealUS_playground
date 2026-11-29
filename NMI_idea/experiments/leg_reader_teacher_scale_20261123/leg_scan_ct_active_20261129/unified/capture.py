@@ -17,6 +17,8 @@ from ct_capture import MODES, Geometry, KinematicCapture, atomic_npz, manifest_s
 BASE = Path(__file__).resolve().parents[1]
 TASKS = ("full", "cued")
 ARM_NAMES = ("blind", "cue_offered")
+DEVELOPMENT_SPLITS = ("fit", "tune", "calibration", "calibration_stage3", "reader_gate", "stress_dev")
+DEFAULT_SEEDS = dict(zip(DEVELOPMENT_SPLITS, range(826401, 826407), strict=True))
 ACTIONS_BY_NAME = {action.name: index for index, action in enumerate(env.ACTIONS)}
 REVIEW_NAMES = (
     "window_minus_14", "window_plus_14", "window_minus_30", "window_plus_30",
@@ -106,15 +108,17 @@ def ambiguous_view(episode):
     """Measure overlap among anonymous echoes from the last acquired burst."""
     site, packet = episode.history[-1]
     valid = episode.public["valid"][site, packet, 0]
-    points = episode.public["echo"][site, packet, 0, valid]
+    points = episode.public["echo"][site, packet, 0, valid, 3:5]
     if len(points) < 2:
         return True
-    separation = np.linalg.norm(points[:, None, :2] - points[None, :, :2], axis=-1)
-    return bool(np.any((separation > 0.) & (separation < 8.)))
+    first, second = np.triu_indices(len(points), 1)
+    return bool(np.any(np.linalg.norm(points[first] - points[second], axis=-1) < 8.))
 
 
 def advance_common(episode, rng, *, diversify):
     """Stop for review by a public site schedule and observed echo overlap."""
+    if episode.done:
+        return
     scheduled = int(rng.integers(env.SITES))
     if episode.case.task == "full" and rng.random() < .40:
         scheduled = episode.query_site
@@ -138,7 +142,8 @@ def advance_common(episode, rng, *, diversify):
 
 def review_forks(episode, rng):
     """Capture one new view and one gated repeat from a shared prefix."""
-    if episode.location < 0 or np.count_nonzero(episode.order[episode.location]) > env.PACKETS - 2:
+    if (episode.done or episode.location < 0
+            or np.count_nonzero(episode.order[episode.location]) > env.PACKETS - 2):
         return None
     plans = episode.plans()
     repeat = plans[env.REPEAT]
@@ -156,13 +161,9 @@ def review_forks(episode, rng):
     action = eligible[0]
     active = plans[action]
     gate = max(repeat.gate, active.gate)
-    elapsed = gate + env.PACKET_END
     left, right = episode.fork(), episode.fork()
-    for arm, choice in ((left, env.REPEAT), (right, action)):
-        scheduled = list(arm.plans())
-        scheduled[choice] = replace(scheduled[choice], elapsed=elapsed, gate=gate)
-        arm._plan_cache = tuple(scheduled)
-        arm._execute(choice)
+    left._execute(env.REPEAT, synchronized_gate=gate)
+    right._execute(action, synchronized_gate=gate)
     return left, right
 
 
@@ -278,15 +279,17 @@ def archive_task(geometries, rig, parents, args, task):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--split", required=True,
-                        choices=("fit", "tune", "calibration", "calibration_stage3", "reader_gate", "stress_dev"))
+    parser.add_argument("--split", required=True, choices=DEVELOPMENT_SPLITS)
     parser.add_argument("--manifest", type=Path, default=BASE / "split_manifest.json")
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--seed", type=int, default=826401)
-    parser.add_argument("--blocks", type=int, default=1)
+    parser.add_argument("--seed", type=int, help="Default is fixed per split. Use fresh seeds for Stage 3 reader gates.")
+    parser.add_argument("--blocks", type=int, help="Blocks per parent, default 6 for fit and 4 for other splits.")
     parser.add_argument("--seconds", type=float, default=env.Budget.seconds)
     parser.add_argument("--distance-mm", type=float, default=env.Budget.distance_mm)
     args = parser.parse_args()
+    args.seed = DEFAULT_SEEDS[args.split] if args.seed is None else args.seed
+    if args.blocks is None:
+        args.blocks = 6 if args.split == "fit" else 4
     if args.blocks < 1 or args.seed < 0:
         parser.error("Use positive blocks and a nonnegative seed")
     parts = development_partitions(args.manifest)

@@ -92,6 +92,7 @@ class ReaderData:
             present[..., 0] = true_target.any(axis=(2, 3))
         order, matched = paired_orders(public, active)
         partner = feedback_pairs(public, private, order)
+        stop_failed_cue_histories(public, order, matched, partner)
         valid = valid.reshape(len(ep), SITES, -1)
         return cls(
             task, public, private, (p, q), private['parent_seed'], ep, order, matched, valid,
@@ -115,6 +116,23 @@ class ReaderData:
             self.prepared = prepare_public(self.public, task=self.task, materials=materials)
             self.prepared_with_materials = materials
         return self.prepared
+
+
+def stop_failed_cue_histories(public, order, matched, partner):
+    """Keep the attempted first packet from pre-fix failed-handoff archives."""
+    if 'cue_offered' not in public:
+        return
+    offered = np.asarray(public['cue_offered'], bool)
+    known = np.asarray(public['anchor_valid'], bool)
+    if offered.shape != matched.shape or known.shape != matched.shape:
+        raise ValueError('Cue flags must have one entry per episode')
+    failed = offered & ~known
+    if not failed.any():
+        return
+    for name, ranks in order.items():
+        order[name] = np.where(failed[:, None, None] & (ranks > 1), 0, ranks)
+    matched[failed] = False
+    partner[failed | ((partner >= 0) & failed[partner.clip(0)])] = -1
 
 
 def paired_orders(public, active):
@@ -232,7 +250,7 @@ def feedback_pairs(public, private, order):
         for key in ('echo', 'valid', 'response_valid', 'pose', 'axes', 'neutral_xyz'):
             if not np.array_equal(public[key][a][before], public[key][r][before], equal_nan=True):
                 raise ValueError(f'Dynamic feedback counterpart mutated old observed {key}')
-        for key in ('anchor', 'anchor_valid', 'anchor_neutral', 'cue_address', 'cue_role',
+        for key in ('anchor', 'anchor_valid', 'anchor_neutral', 'cue_address', 'cue_role', 'cue_offered',
                     'requested_role', 'query_id', 'query_site', 'site_center', 'neutral_rotation'):
             if key in public and not np.array_equal(public[key][a], public[key][r], equal_nan=True):
                 raise ValueError(f'Dynamic feedback counterpart changed public context {key}')

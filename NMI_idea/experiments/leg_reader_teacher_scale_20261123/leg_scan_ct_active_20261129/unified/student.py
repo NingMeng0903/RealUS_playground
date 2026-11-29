@@ -12,7 +12,8 @@ from torch import nn
 from .capture import development_partitions
 from .policy_analysis import Direct, FixedReview, digest, evaluate, export_probes, gate, load_mpc, require_teacher_gate, write_json
 from .policy_env import Budget, SurfaceSource
-from .policy_learning import Actor, Critic, NeuralPolicy, Replay, aawr_batch, checkpoint, load_models, run_episode
+from .policy_learning import (DEFAULT_EXPECTILE, Actor, Critic, NeuralPolicy, Replay, aawr_batch, checkpoint,
+                              load_models, run_episode)
 from .reader import load_frozen_reader
 from .teacher import cohort, common
 
@@ -30,7 +31,8 @@ def training_batch(teacher, online, rng, batch_size):
 
 def optimize(actor, critics, targets, optimizers, samples, args, *, warm):
     return aawr_batch(actor, critics, targets, optimizers[0], optimizers[1], samples,
-                      device=args.device, beta=args.aawr_beta, max_weight=args.max_weight, warm=warm)
+                      device=args.device, beta=args.aawr_beta, max_weight=args.max_weight, warm=warm,
+                      expectile=args.expectile)
 
 
 def fit(args):
@@ -196,12 +198,14 @@ def main():
     cli.add_argument("--batch-size", type=int, default=48)
     cli.add_argument("--aawr-beta", type=float, default=.35)
     cli.add_argument("--max-weight", type=float, default=20.)
+    cli.add_argument("--expectile", type=float, default=DEFAULT_EXPECTILE)
     args = cli.parse_args()
     if (args.seed < 0 or any(getattr(args, key) < 1 for key in ("teacher_per_parent", "online_per_parent", "online_capacity",
             "tune_per_parent", "warm_updates", "iterations", "updates", "eval_every"))
             or args.batch_size < 2 or args.batch_size % 2 or not np.isfinite([args.aawr_beta, args.max_weight]).all()
-            or args.aawr_beta <= 0 or args.max_weight < 1):
-        cli.error("Use positive counts, an even batch size, a positive AAWR temperature and max weight of at least 1")
+            or args.aawr_beta <= 0 or args.max_weight < 1 or not np.isfinite(args.expectile)
+            or not 0. < args.expectile < 1.):
+        cli.error("Use positive counts, an even batch size, a positive AAWR temperature, an expectile in (0, 1), and max weight of at least 1")
     fit(args)
 
 

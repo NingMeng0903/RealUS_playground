@@ -26,6 +26,22 @@ PUBLIC_KEYS = (
 )
 NODE_WIDTH = 5 + 2 + 3 + PROGRAMS + FRAMES + 3 + 2 + 2 + 1 + IPE_WIDTH
 FLOOR = -1.e4
+EXP_FLOOR = -30.
+UNIT_EPS = 1.e-6
+EDGE_LOGIT_CAP = 4.
+
+
+def _exp_decay(distance, scale):
+    """Finite exponential decay for public distances and registration overlap."""
+    distance = distance.clamp_min(0.)
+    exponent = (-distance / distance.new_tensor(scale)).clamp_min(EXP_FLOOR)
+    return exponent.exp()
+
+
+def _safe_unit(value):
+    """Normalize vectors without an undefined zero-vector derivative."""
+    squared = value.square().sum(-1, keepdim=True)
+    return value * (squared + UNIT_EPS ** 2).rsqrt()
 
 
 def history_order(history):
@@ -178,17 +194,39 @@ def _scatter_rows(values, address, valid, rows):
 
 
 def _masked_softmax(logits, valid):
+    # Keep masked logits finite and leave a normalized zero vector when a row
+    # has no support. This is also the dustbin fallback for empty packets.
     probability = logits.masked_fill(~valid, FLOOR).softmax(-1) * valid
     return probability / probability.sum(-1, keepdim=True).clamp_min(1.e-8)
+
+
+def _view_overlap(prepared, order):
+    """Causal same-site overlap between the current and prior public views."""
+    center_pose = prepared.pose[..., 0, :]
+    centroid_delta = torch.cdist(center_pose, center_pose)
+    # A repeat has the same beam direction (column 2) and section normal
+    # (column 1). The normal alone cannot distinguish an identical view
+    # from a circumferential window, whose beam direction changes.
+    beam = _safe_unit(prepared.axes[..., 0, :, 2])
+    normal = _safe_unit(prepared.axes[..., 0, :, 1])
+    beam_alignment = (beam @ beam.transpose(-1, -2)).clamp(0., 1.)
+    normal_alignment = (normal @ normal.transpose(-1, -2)).clamp(0., 1.)
+    alignment = beam_alignment.pow(8) * normal_alignment.pow(8)
+    # overlap[current, prior] may use only a strictly earlier acquisition;
+    # future or same-rank views cannot change the current packet weight.
+    previous = (order[..., None, :] > 0) & (order[..., None, :] < order[..., :, None])
+    return _exp_decay(centroid_delta, 14.) * alignment * previous
 
 
 class UnifiedReader(nn.Module):
     """Bidirectional, factorized multi-hypothesis inference on acquired echoes."""
 
-    def __init__(self, width=48, hypothesis_count=8, message_steps=2, materials=True, dropout=.08):
+    def __init__(self, width=48, hypothesis_count=8, message_steps=SITES - 1, materials=True, dropout=.08):
         super().__init__()
         if width < 16 or hypothesis_count < 2 or message_steps < 1:
             raise ValueError('Reader needs nontrivial width, multiple hypotheses and evidence updates')
+        # Five updates let a message cross the six-site route. Explicit values
+        # supplied by old weight bundles remain accepted for artifact loading.
         self.config = dict(width=width, hypothesis_count=hypothesis_count,
                            message_steps=message_steps, materials=materials, dropout=dropout)
         self.node = nn.Sequential(nn.Linear(NODE_WIDTH, width), nn.LayerNorm(width), nn.GELU(),
@@ -239,7 +277,7 @@ class UnifiedReader(nn.Module):
         anchor_ipe = relative_ipe(
             phase, prepared.anchor_phase[:, None, None, :], jacobian, anchor_jacobian,
             variance, anchor_variance, support & (anchor_used & prepared.anchor_support)[:, None, None],
-            residual, 1.4, torch.exp(-distance / 180.),
+            residual, 1.4, _exp_decay(distance, 180.),
         )
         kind = prepared.kind[batch, site, program]
         query = (site == prepared.query_site[:, None, None]) & ~prepared.task[:, None, None]
@@ -253,12 +291,7 @@ class UnifiedReader(nn.Module):
         burst_base = torch.as_tensor(correlation, dtype=phase.dtype, device=phase.device)[prepared.kind]
         # An acquired alternative remains a first look if there is no earlier packet
         # at the site. Otherwise discount using actual overlap with past acquisitions.
-        center_pose = prepared.pose[..., 0, :]
-        centroid_delta = torch.cdist(center_pose, center_pose)
-        normals = prepared.axes[..., 0, :, 1]
-        alignment = (normals @ normals.transpose(-1, -2)).clamp(0., 1.)
-        previous = (order[..., None, :] > 0) & (order[..., None, :] < order[..., :, None])
-        overlap = torch.exp(-centroid_delta / 14.) * alignment.pow(8) * previous
+        overlap = _view_overlap(prepared, order)
         max_overlap = overlap.amax(-1)
         burst_weight = 1. - ((1. - burst_base) * max_overlap)
         burst_weight = burst_weight * (order > 0)
@@ -281,7 +314,11 @@ class UnifiedReader(nn.Module):
         lo, hi = torch.minimum(sites[:, None], sites[None, :]), torch.maximum(sites[:, None], sites[None, :])
         intervening = ((lo[..., None] < torch.arange(SITES, device=sites.device))
                        & (hi[..., None] > torch.arange(SITES, device=sites.device)))
-        next_observed = ~(intervening[None, ...] & x['observed'][:, None, None, :]).any(-1)
+        # A started station with no retained row is not a carrier. Use only
+        # visible candidates for spacing the cross-site graph; endpoints still
+        # require x['keep'], while x['observed'] remains the acquisition mask.
+        carrier = x['keep'].any(-1) & x['observed']
+        next_observed = ~(intervening[None, ...] & carrier[:, None, None, :]).any(-1)
         other_frame = frames[..., :, None] != frames[..., None, :]
         support = endpoints[..., :, None] & endpoints[..., None, :]
         support = support & ((same_site & other_frame) | (~same_site & next_observed))
@@ -307,10 +344,10 @@ class UnifiedReader(nn.Module):
                 phase[..., :, None, :], phase[..., None, :, :], jac[..., :, None, :, :],
                 jac[..., None, :, :, :], var[..., :, None, :], var[..., None, :, :],
                 support & valid[..., :, None] & valid[..., None, :],
-                sigma[..., :, None], sigma[..., None, :], torch.exp(-marker / 180.),
+                sigma[..., :, None], sigma[..., None, :], _exp_decay(marker, 180.),
             )
             geometry = geometry + self.material_edge(ipe).squeeze(-1)
-        z = F.normalize(self.link(hidden.reshape(b, n, -1)), dim=-1)
+        z = _safe_unit(self.link(hidden.reshape(b, n, -1)))
         affinity = geometry + 2. * (z @ z.transpose(-1, -2))
         affinity = .5 * (affinity + affinity.transpose(-1, -2))
         affinity = affinity.masked_fill(~support, FLOOR)
@@ -390,8 +427,17 @@ class UnifiedReader(nn.Module):
         # Null residual removes the need to attach an unmatched echo to another vessel.
         values = hidden.reshape(b, n, h)
         evidence_weight = x['row_weight'].reshape(b, 1, n)
-        edge = (link - self.link_dustbin).clamp(FLOOR, 12.).exp() * support * evidence_weight
-        message = ((edge @ values) / (1. + edge.sum(-1, keepdim=True))).reshape_as(hidden)
+        # Use an explicit finite null logit and a smooth bounded link odds.
+        # This prevents an overconfident edge from saturating the residual
+        # message while retaining gradients throughout the available range.
+        edge_logit = EDGE_LOGIT_CAP * torch.tanh(
+            (link - self.link_dustbin) / EDGE_LOGIT_CAP,
+        )
+        edge_logit = edge_logit + (evidence_weight + 1.e-8).log()
+        edge_logit = edge_logit.masked_fill(~support, FLOOR)
+        null_logit = torch.zeros_like(edge_logit[..., :1])
+        edge_probability = torch.cat((edge_logit, null_logit), dim=-1).softmax(-1)[..., :-1]
+        message = (edge_probability @ values).reshape_as(hidden)
         graph = self.graph(torch.cat((hidden, message, spectrum), -1))
         embedded = F.dropout(graph, p=self.config['dropout'], training=self.training and not stable)
         embedding = self.graph_output(embedded) * x['keep'][..., None]
@@ -457,14 +503,23 @@ class UnifiedReader(nn.Module):
 
 def candidate_evidence(prediction):
     """Best same-packet pair of distinct acquired frames and its raw score."""
+
+    def safe_sqrt(value):
+        # sqrt'(0) is infinite. The shifted form is exactly zero at zero,
+        # preserves the absence mask, and has a finite slope for gradients.
+        epsilon = value.new_tensor(1.e-12)
+        return (value.clamp_min(0.) + epsilon).sqrt() - epsilon.sqrt()
+
     b, s, rows, roles = prediction.probabilities.shape
     slots = rows // (PROGRAMS * FRAMES)
     scores = prediction.probabilities[..., :2].reshape(b, s, PROGRAMS, FRAMES, slots, 2)
     best, slot = scores.max(dim=4)
     top, frames = best.topk(2, dim=3)
-    pair_score = top.prod(dim=3).clamp_min(0.).sqrt()
+    pair_score = safe_sqrt(top.prod(dim=3))
     pair_score = pair_score * prediction.request[..., None, :]
-    pair_score = pair_score * (1. - prediction.hypothesis_probability[..., -1]).clamp_min(0.)[..., None, :].sqrt()
+    pair_score = pair_score * safe_sqrt(
+        (1. - prediction.hypothesis_probability[..., -1]).clamp_min(0.)[..., None, :],
+    )
     score, program = pair_score.max(dim=2)
     gather = program[:, :, None, None, :].expand(b, s, 1, 2, 2)
     chosen_frames = frames.gather(2, gather).squeeze(2)
