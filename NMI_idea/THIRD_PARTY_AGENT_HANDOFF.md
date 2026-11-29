@@ -59,6 +59,9 @@ L=NMI_idea/experiments/leg_reader_teacher_scale_20261123
 |胆囊反馈；胆囊 belief-RL|`experiment/gallbladder-feedback-20261120`；`experiment/gallbladder-belief-rl-20261120`|`10132503`；`cbb5e9a0`|
 |腿注册；扩量教师；读者反馈|`experiment/leg-registration-teacher-20261123`；`experiment/leg-reader-teacher-scale-20261123`；`experiment/leg-reader-feedback-20261123`|`eea9fae4`；`22d1f9c8`；`2a5bbd5a`|
 |腿 v14；v15；v16|`experiment/leg-topology-reader-v14-20261126`；`experiment/leg-shared-belief-v15-20261126`；`experiment/leg-segment-risk-v16-20261126`|`24b17882`；`e8837c83`；`5e82732a`|
+|CT 联合训练预热实验|`codex/agps-reader-teacher-cotraining-20261129`|`fabdeb9ac`|
+
+2026-11-29，V8.5.x、胆囊 belief-RL、腿部 v16 和 CT 联合训练四条实验线的原始提交接入 `main` 历史。现行源码、放行门槛和迁移证据以合并前的 `main` 快照为准。历史版的源码、实验设置和补充证据可按上表的原提交读取。
 
 ## 5. 当前统一版：Gate 2 PASS，Gate 3 FAIL，Step 4 未运行
 
