@@ -458,13 +458,12 @@ def plot_gate(gate: Mapping[str, Any] | None, out: Path) -> Path:
              ha="center", va="top", fontsize=14, fontweight="semibold", color=color)
     fig.text(.5, .935, note, ha="center", va="top", fontsize=8.5, color="#69717a")
     rows = risk_rows(gate)
-    labels = [f"{cell_label(row['cell'])}\n{row['role']}" for row in rows]
+    labels = [cell_label(row["cell"]).replace(" · ", "\n") + f" · {row['role']}" for row in rows]
     x = np.arange(len(rows))
     for ax, key, title, ylabel in ((risk_ax, "upper", "Delivery risk upper bound", "Parent-cluster upper 95%"),
                                    (coverage_ax, "coverage", "Selective delivery coverage", "Coverage")):
         setup_axis(ax, title, ylabel, proportion=True)
-        ax.set_xlabel("Gate stratum")
-        ax.set_xticks(x, labels, rotation=45, ha="right", fontsize=7.2)
+        ax.set_xticks(x, labels, fontsize=7.2)
         plotted = False
         for index, row in enumerate(rows):
             value = row[key]
