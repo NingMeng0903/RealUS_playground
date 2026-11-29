@@ -41,10 +41,18 @@ def json_read(path):
     return json.loads(Path(path).read_text())
 
 
+def _json_default(value):
+    """Convert NumPy scalar diagnostics without weakening JSON validation."""
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f'Object of type {type(value).__name__} is not JSON serializable')
+
+
 def json_write(path, data):
     path = Path(path)
     tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False,
+                              default=_json_default) + '\n')
     tmp.replace(path)
 
 
@@ -170,9 +178,10 @@ def checkpoint_save(path, model, epoch, stage):
 def tune_epoch(model, sources, batch, device):
     result = {}
     for data in sources:
-        output = collect(model, data, DEFAULT_CORRELATION, True, batch, device, histories=(
-            'before_order', 'review_order_repeat', 'review_order_active', 'active_order',
-        ))
+        # Keep this round on the shared complete history set.  In particular,
+        # tune_endpoint_metrics needs ``repeat_order`` in addition to the
+        # before/review/active histories used by the older diagnostics.
+        output = collect(model, data, DEFAULT_CORRELATION, True, batch, device)
         final = output['active_order']
         truth = final['row_correct']
         seen = final['visible'] & final['cue_eligible'][:, None, None]
@@ -436,6 +445,13 @@ def material_ablation(model, control, calibration, control_cal, sources, batch, 
                     selected_rows, data.parents[selected],
                 )
                 interval95 = material_better['paired_parent_ci95']
+                # Candidate witnesses are not the pairing identity for this
+                # ablation.  Record equality only as a scoped diagnostic; the
+                # paired comparison above remains on the acquired ``visible``
+                # rows and must not be rejected when witnesses differ.
+                candidate_address_equal = np.array_equal(
+                    fitted['address'][selected], baseline['address'][selected],
+                )
                 cell = f'{data.task}:{cue}'
                 required_for_release = (
                     cell in MATERIAL_RELEASE_CELLS
