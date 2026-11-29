@@ -17,6 +17,13 @@
 
 全链路启动：[`MD/COMMAND.md`](MD/COMMAND.md)。根目录 `source env.sh`。
 
+## Anatomical GPS
+
+从[研究交接与复现说明](NMI_idea/THIRD_PARTY_AGENT_HANDOFF.md)进入，查看实验版本、原始结果、复现命令和外部数据依赖。
+
+- [统一版 Step 3R 交接](NMI_idea/experiments/anatomical_gps_unified_20261126/HANDOFF.md)记录读图器与认证评测结果。
+- [CT 主动续扫协议](NMI_idea/experiments/leg_reader_teacher_scale_20261123/leg_scan_ct_active_20261129/PROTOCOL.md)定义数据划分、任务与评估口径。
+
 ## 规划中的包（按需新建同级目录）
 
 | 建议目录名 | 职责 |
