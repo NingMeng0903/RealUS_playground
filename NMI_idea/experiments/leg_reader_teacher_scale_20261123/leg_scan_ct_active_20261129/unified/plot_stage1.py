@@ -30,6 +30,7 @@ VARIANT_COLOR = {"ipe": "#1b6ca8", "no_ipe": "#b14d2c"}
 TASKS = ("full", "cued")
 CUES = (0, 1)
 CUE_LABEL = {0: "blind", 1: "cued"}
+TASK_LABEL = {"full": "Full leg", "cued": "Local scan"}
 CELL_COLOR = {
     ("full", 0): "#1b6ca8", ("full", 1): "#5aa5d6",
     ("cued", 0): "#b14d2c", ("cued", 1): "#e69b6c",
@@ -273,7 +274,7 @@ def plot_learning(variants: Mapping[str, Variant], out: Path) -> Path:
                      xytext=(5, -12), textcoords="offset points", fontsize=7.5, color="#69717a")
 
     for ax, task in zip((axes[2], axes[3]), TASKS):
-        setup_axis(ax, f"Fixed-address gain · {task}", "Active − repeat (fraction)")
+        setup_axis(ax, f"Fixed-address gain · {TASK_LABEL[task]}", "Active − repeat (fraction)")
         plotted = False
         for name in VARIANTS:
             variant = variants[name]
@@ -300,12 +301,12 @@ def plot_learning(variants: Mapping[str, Variant], out: Path) -> Path:
             no_data(ax)
 
     ax = axes[4]
-    setup_axis(ax, "True-pair support", "Fraction", proportion=True)
+    setup_axis(ax, "Candidate pairs before threshold", "Fraction of requests", proportion=True)
     plotted = False
     for name in VARIANTS:
         variant = variants[name]
-        for metric, linestyle, label in (("pair_coverage", "-", "true-pair coverage"),
-                                          ("pair_accuracy", "--", "true-pair accuracy")):
+        for metric, linestyle, label in (("pair_coverage", "-", "pair found"),
+                                          ("pair_accuracy", "--", "pair verified")):
             def fn(row, metric=metric):
                 values = [pair(row, task, cue, metric)[0] for task in TASKS for cue in CUES]
                 values = [value for value in values if value is not None]
@@ -323,7 +324,7 @@ def plot_learning(variants: Mapping[str, Variant], out: Path) -> Path:
                             offset=(5, 7 if metric == "pair_coverage" else -22))
     if plotted:
         ax.legend(frameon=False, fontsize=7.7, loc="best")
-        ax.text(.02, .03, "macro across task × cue cells", transform=ax.transAxes,
+        ax.text(.02, .03, "Macro across task × cue cells · n = assigned cases", transform=ax.transAxes,
                 fontsize=7.5, color="#69717a")
     else:
         no_data(ax)
@@ -391,9 +392,8 @@ def risk_rows(gate: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not gate or not isinstance(gate.get("results"), Mapping):
         return []
     rows = []
-    # cued:1 is diagnostic-only for the IPE stress comparison and is not a
-    # primary reader-gate cell.
-    for cell in ("full:0", "full:1", "cued:0"):
+    # All four cells have primary reader-risk requirements.
+    for cell in (f"{task}:{cue}" for task in TASKS for cue in CUES):
         result = gate["results"].get(cell)
         if not isinstance(result, Mapping) or not isinstance(result.get("risk"), Mapping):
             continue
@@ -441,6 +441,11 @@ def gate_status(gate: Mapping[str, Any] | None) -> tuple[str, str]:
     return "UNAVAILABLE", "gate.json has no boolean passed field"
 
 
+def cell_label(cell: str) -> str:
+    task, cue = cell.split(":")
+    return f"{TASK_LABEL[task]} · {CUE_LABEL[int(cue)]}"
+
+
 def plot_gate(gate: Mapping[str, Any] | None, out: Path) -> Path:
     fig = plt.figure(figsize=(14.2, 8.8))
     grid = fig.add_gridspec(2, 2, height_ratios=(1., 1.25), left=.25, right=.985,
@@ -453,7 +458,7 @@ def plot_gate(gate: Mapping[str, Any] | None, out: Path) -> Path:
              ha="center", va="top", fontsize=14, fontweight="semibold", color=color)
     fig.text(.5, .935, note, ha="center", va="top", fontsize=8.5, color="#69717a")
     rows = risk_rows(gate)
-    labels = [f"{row['cell']}\n{row['role']}" for row in rows]
+    labels = [f"{cell_label(row['cell'])}\n{row['role']}" for row in rows]
     x = np.arange(len(rows))
     for ax, key, title, ylabel in ((risk_ax, "upper", "Delivery risk upper bound", "Parent-cluster upper 95%"),
                                    (coverage_ax, "coverage", "Selective delivery coverage", "Coverage")):
@@ -466,7 +471,8 @@ def plot_gate(gate: Mapping[str, Any] | None, out: Path) -> Path:
             if value is None:
                 continue
             plotted = True
-            bar_color = "#3b8c67" if key == "coverage" or value <= RISK_CEILING else "#c65347"
+            within_limit = value >= COVERAGE_FLOOR if key == "coverage" else value <= RISK_CEILING
+            bar_color = "#3b8c67" if within_limit else "#c65347"
             ax.bar(index, value, color=bar_color, edgecolor="white", linewidth=.6, width=.72)
             count = f"\n{row['accepted'] if row['accepted'] is not None else '—'}/{row['requested'] if row['requested'] is not None else '—'}"
             ax.text(index, min(value + .025, 1.02), f"{value:.2f}{count}", ha="center", va="bottom", fontsize=7)
@@ -478,11 +484,15 @@ def plot_gate(gate: Mapping[str, Any] | None, out: Path) -> Path:
     coverage_ax.legend(frameon=False, fontsize=7.5, loc="lower right")
 
     stress = stress_rows(gate)
-    setup_axis(stress_ax, "Independent IPE stress effect", "Gate cell / condition")
+    setup_axis(stress_ax, "Independent IPE stress effect", "")
     stress_ax.set_xlabel("Accuracy difference (percentage points)")
     stress_ax.axvline(0, color="#89929b", linewidth=.9)
-    stress_labels = [f"{row['cell']} · {row['condition'].replace('_', ' ')}"
-                     + (" [diagnostic]" if row["cell"] == "cued:1" else "") for row in stress]
+    stress_labels = [
+        f"{cell_label(row['cell'])} · "
+        + ("deformed + branch drop" if row["condition"].endswith("drop") else "deformed")
+        + (" [diagnostic]" if row["required"] is False else "")
+        for row in stress
+    ]
     y = np.arange(len(stress))
     stress_ax.set_yticks(y, stress_labels, fontsize=8)
     plotted = False
@@ -501,17 +511,15 @@ def plot_gate(gate: Mapping[str, Any] | None, out: Path) -> Path:
         else:
             stress_ax.plot(delta, index, "o", color=marker_color, markersize=5, zorder=4)
         count = f"  n={row['rows']:,}" if row["rows"] is not None else ""
-        vertical_offset = 8 if index % 2 == 0 else -11
-        stress_ax.annotate(f"{delta:+.2f} pp{count}", (delta, index), xytext=(7, vertical_offset),
-                           textcoords="offset points", va="bottom" if vertical_offset > 0 else "top",
-                           fontsize=7.5)
+        stress_ax.annotate(f"{delta:+.2f} pp{count}", (delta, index), xytext=(6, 5),
+                           textcoords="offset points", va="bottom", fontsize=7.5)
     if not plotted:
         no_data(stress_ax, "unavailable (missing gate or stress deltas)")
     stress_ax.set_ylim(-.8, max(len(stress) - .2, .8))
     stress_ax.invert_yaxis()
     stress_ax.grid(axis="x", color="#d7dde3", linewidth=.7)
-    stress_ax.text(.01, .02, "Whiskers: parent-bootstrap 95% CI; pp = percentage points; gaps = null/zero denominator.",
-                   transform=stress_ax.transAxes, fontsize=7.5, color="#69717a")
+    fig.text(.25, .025, "Whiskers show parent-bootstrap 95% intervals. Gaps mark unavailable estimates.",
+             fontsize=7.5, color="#69717a")
     path = out / "stage1_gate_summary.png"
     # Keep the explicit status title in the raster bounds; constrained layout
     # plus tight bounding boxes can otherwise crop a figure-level title.
