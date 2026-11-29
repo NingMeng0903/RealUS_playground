@@ -7,8 +7,8 @@ from torch.nn import functional as F
 from .reader import FLOOR, SITES
 
 LOSS_WEIGHTS = {
-    'role': 1., 'selection': .44, 'association': .24, 'junction': .22,
-    'geodesic': .26, 'cross_case': .07, 'old_address': .45, 'evidential': .24,
+    'role': 1., 'selection': .44, 'association': .24, 'junction': .28,
+    'geodesic': .40, 'branch': .30, 'cross_case': .08, 'old_address': .65, 'evidential': .24,
 }
 CLASS_WEIGHTS = (1., 2.1, 1., 1.25, 1.65)
 UNIT_EPS = 1.e-6
@@ -76,7 +76,16 @@ def transport_loss(prediction, semantic):
 
 
 def geometry_loss(prediction, data, ids):
+    """Parameter-free scale-adaptive geodesic tree metric preservation.
+
+    Normalizes each episode's vascular graph distances by its own empirical
+    local (25th-percentile) and global (95th-percentile) geodesic scales via
+    log(1 + d / s_loc) / log(1 + s_max / s_loc).  This adapts automatically
+    between short local scans (~60 mm) and whole-leg scans (~700 mm) without
+    any hardcoded mm scale constant or long-range saturation.
+    """
     losses = []
+    eps = 1.e-12
     for batch, case in enumerate(ids):
         address, distance = data.geodesic_samples[case]
         if len(address) < 2:
@@ -84,32 +93,90 @@ def geometry_loss(prediction, data, ids):
         s, r = torch.as_tensor(address.T, device=prediction.embedding.device, dtype=torch.long)
         visible = prediction.visible[batch, s, r]
         emb = _safe_unit(prediction.embedding[batch, s, r])
-        # Do not use cdist here: its norm derivative is undefined for
-        # identical/zero pairs. This is the squared unit-embedding distance
-        # (1 - cosine for nonzero unit vectors) and remains finite at zero.
+        # Shifted Euclidean chord distance ||z_i - z_j|| / 2 in [0, 1] with
+        # finite derivative at zero (no cdist NaN).
         difference = emb[:, None, :] - emb[None, :, :]
-        latent = difference.square().sum(-1) * .5
+        latent = (difference.square().sum(-1) * .25 + eps).sqrt() - eps ** .5
         mm = torch.as_tensor(distance, device=emb.device, dtype=emb.dtype)
-        target = 1. - torch.exp(-mm / 55.)
+        finite = torch.isfinite(mm)
+        mm_safe = torch.where(finite, mm.clamp_min(0.), torch.zeros_like(mm))
         eye = torch.eye(len(s), dtype=torch.bool, device=s.device)
-        weights = (visible[:, None] & visible[None, :] & ~eye).to(emb)
-        # Nearby distinct continuations and the branch transition are
-        # oversampled relative to distant nodes whose target saturates.
-        weights = weights * torch.where(mm < 70., 2., 1.)
-        losses.append(masked_mean(F.smooth_l1_loss(latent, target, reduction='none', beta=.12), weights))
+        valid_pair = visible[:, None] & visible[None, :] & ~eye
+        if not valid_pair.any():
+            continue
+        pos = mm_safe[valid_pair & finite & (mm_safe > 0.)]
+        if len(pos):
+            s_loc = torch.quantile(pos, .25).clamp_min(1.e-3)
+            s_max = torch.quantile(pos, .95).clamp_min(s_loc * 1.1)
+            fin_target = (torch.log1p(mm_safe / s_loc) / torch.log1p(s_max / s_loc)).clamp(0., 1.)
+        else:
+            fin_target = torch.zeros_like(mm_safe)
+        target = torch.where(finite, fin_target, torch.ones_like(fin_target))
+        weights = valid_pair.to(emb)
+        stress = masked_mean(F.smooth_l1_loss(latent, target, reduction='none', beta=.10), weights)
+        # Scale-free Pearson correlation alignment over all observed pairs.
+        lv = latent[valid_pair]
+        tv = target[valid_pair]
+        t_std = tv.std(unbiased=False)
+        if len(lv) >= 4 and t_std > 1.e-5:
+            l_centered = lv - lv.mean()
+            t_centered = tv - tv.mean()
+            denom = (l_centered.square().sum() * t_centered.square().sum() + eps).sqrt()
+            corr_loss = .5 * (1. - (l_centered * t_centered).sum() / denom)
+            stress = stress + .35 * corr_loss
+        losses.append(stress)
+    return torch.stack(losses).mean() if losses else prediction.embedding.sum() * 0.
+
+
+def branch_contrast_loss(prediction, topology):
+    """Parameter-free same-branch vs cross-branch latent tree separation.
+
+    Uses offline branch continuation IDs (never vessel names) to separate
+    distinct vascular limbs cleanly at bifurcations while keeping echoes on
+    the same continuous vessel tube cohesive.
+    """
+    losses = []
+    tau = 6.5
+    b = prediction.embedding.shape[0]
+    for batch in range(b):
+        valid = prediction.visible[batch] & (topology[batch] >= 0)
+        if int(valid.sum()) < 3:
+            continue
+        emb = _safe_unit(prediction.embedding[batch][valid])
+        topo = topology[batch][valid]
+        eye = torch.eye(len(topo), dtype=torch.bool, device=topo.device)
+        same = (topo[:, None] == topo[None, :]) & ~eye
+        diff = topo[:, None] != topo[None, :]
+        has_both = same.any(-1) & diff.any(-1)
+        if not has_both.any():
+            continue
+        sim = (emb @ emb.T) * tau
+        same_f = same[has_both].to(emb)
+        diff_f = diff[has_both].to(emb)
+        sim_b = sim[has_both]
+        # Class-balanced log-mean-exp contrastive ranking per anchor echo.
+        pos_lse = torch.logsumexp(sim_b.masked_fill(~same[has_both], -1.e4), dim=-1) - same_f.sum(-1).log()
+        neg_lse = torch.logsumexp(sim_b.masked_fill(~diff[has_both], -1.e4), dim=-1) - diff_f.sum(-1).log()
+        losses.append(F.softplus(neg_lse - pos_lse).mean())
     return torch.stack(losses).mean() if losses else prediction.embedding.sum() * 0.
 
 
 def cross_case_loss(prediction, label):
-    # Align the same role across different shape/pose cases, keeping the
-    # case-local graph loss responsible for the along-vessel geometry.
-    z = _safe_unit(prediction.embedding)
-    roles = F.one_hot(label.clamp_min(0), 5)[..., :3].to(z) * prediction.visible[..., None]
-    counts = roles.sum((1, 2))
-    mean = _safe_unit(torch.einsum('bsrw,bsrc->bcw', z, roles))
+    """Station-stratified cross-leg alignment for main trunk and side junctions.
+
+    Aligning per (station, role) for main and side preserves the proximal-to-
+    distal S0..S5 tree trunk instead of folding all stations into one cluster,
+    and avoids collapsing distinct rival branches together.
+    """
+    z = _safe_unit(prediction.embedding)  # (B, S, R, W)
+    b, s = z.shape[:2]
+    roles = F.one_hot(label.clamp_min(0), 5)[..., :2].to(z) * prediction.visible[..., None]  # (B, S, R, 2)
+    counts = roles.sum(2)  # (B, S, 2)
+    mean = _safe_unit(torch.einsum('bsrw,bsrc->bscw', z, roles)).reshape(b, s * 2, -1)
+    counts = counts.reshape(b, s * 2)
     cosine = torch.einsum('bcw,adw->bcad', mean, mean)
-    other = ~torch.eye(len(mean), device=mean.device, dtype=torch.bool)[:, None, :, None]
-    same = torch.eye(3, device=mean.device, dtype=torch.bool)[None, :, None, :]
+    other = ~torch.eye(b, device=mean.device, dtype=torch.bool)[:, None, :, None]
+    same = torch.eye(s * 2, device=mean.device, dtype=torch.bool)[None, :, None, :]
     support = (counts > 0)[:, :, None, None] & (counts > 0)[None, None, :, :] & other
     return masked_mean(torch.where(same, .25 * (1. - cosine), F.relu(cosine - .35)), support)
 
@@ -203,6 +270,7 @@ def training_loss(model, data, ids, device, cue_mask, correlation):
     role, select, junction, evidential = supervised(active, truth['label'], truth, order)
     align = transport_loss(active, truth['topology'])
     geo = geometry_loss(active, data, ids)
+    branch = branch_contrast_loss(active, truth['topology'])
     cross = cross_case_loss(active, truth['label'])
     matched = torch.as_tensor(data.matched_pair[ids], device=device)
     # ReaderData also marks identical no-review rows as matched so they remain
@@ -244,6 +312,6 @@ def training_loss(model, data, ids, device, cue_mask, correlation):
         paired = torch.ones(int(realized.sum()), device=device, dtype=torch.bool)
         old = old + paired_loss(past, retry, review, truth['label'][realized], paired)
     terms = dict(role=role, selection=select, association=align, junction=junction, geodesic=geo,
-                 cross_case=cross, old_address=old, evidential=evidential)
+                 branch=branch, cross_case=cross, old_address=old, evidential=evidential)
     total = sum(LOSS_WEIGHTS[key] * value for key, value in terms.items())
     return total, {key: float(value.detach()) for key, value in terms.items()}

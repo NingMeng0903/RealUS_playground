@@ -217,10 +217,10 @@ def plausible_chart(points, valid, *, return_extrapolated=False, allow_extension
         & (source[:, 1] <= EXTENSION_MAX_Y_MM)
     )
     radius = np.linalg.norm(proximal.radial(source), axis=1)
-    lateral = source[:, (0, 2)]
+    # Use the public-neutral cylindrical hip envelope around the fitted proximal
+    # axis so strongly rotated/abducted medial thigh echoes inside radial_limit
+    # are not artificially clipped by the sagittal X=0 midline.
     extension &= (radius <= proximal.radial_limit + EXTENSION_ENVELOPE_MARGIN_MM) & (radius >= 1.)
-    extension &= ((lateral >= proximal.low - EXTENSION_ENVELOPE_MARGIN_MM)
-                  & (lateral <= proximal.high + EXTENSION_ENVELOPE_MARGIN_MM)).all(axis=-1)
     extension_ids = np.flatnonzero(extension)
     if len(extension_ids):
         extended_label, extended_jac = _extend_labels(chart, proximal, source[extension_ids])
@@ -247,8 +247,8 @@ def projected_shaft(public, valid, *, geometry_version=GEOMETRY_VERSION):
     pose_basis = np.einsum('bsij,bsafjk->bsafik', public['neutral_rotation'], public['axes'],
                            optimize=True).astype(np.float32)
     beam_jac = np.einsum('...klj,...ji->...kli', jac, pose_basis, optimize=True)
-    depth = np.clip(echo[..., 4], 0., 65.) / 65.
-    quality = np.clip(1. - np.abs(echo[..., 3]) / 27., 0., 1.)
+    depth = np.clip(echo[..., 4], 0., 75.) / 75.
+    quality = np.clip(1. - np.abs(echo[..., 3]) / 25., 0., 1.)
     # Declared observation error varies with depth and visibility. Common registration
     # error is handled separately at the pair level, only after acquiring a prefix.
     sigma = np.stack((1.4 + .8 * depth, .9 + .8 * depth, 1.2 + 1.2 * depth), axis=-1)

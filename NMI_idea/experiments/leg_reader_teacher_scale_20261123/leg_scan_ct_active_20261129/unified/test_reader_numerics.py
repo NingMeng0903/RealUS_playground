@@ -203,6 +203,7 @@ def test_repeat_branch_receives_supervised_gradient_from_training_loss(monkeypat
 
     monkeypatch.setattr(reader_objective, "transport_loss", zero_term)
     monkeypatch.setattr(reader_objective, "geometry_loss", zero_term)
+    monkeypatch.setattr(reader_objective, "branch_contrast_loss", zero_term)
     monkeypatch.setattr(reader_objective, "cross_case_loss", zero_term)
     monkeypatch.setattr(reader_objective, "paired_loss", zero_term)
     model = FakeModel()
@@ -219,3 +220,41 @@ def test_repeat_branch_receives_supervised_gradient_from_training_loss(monkeypat
     true_roles = torch.as_tensor(labels[0, :, 0])
     true_grad = model.repeat_logits.grad[0, sites, 0, true_roles]
     assert torch.all(true_grad < 0), true_grad
+
+
+def test_geometry_loss_is_scale_invariant():
+    rng = torch.Generator().manual_seed(20261129)
+    raw = torch.randn((1, SITES, 4, 8), generator=rng)
+    embedding = raw / raw.norm(dim=-1, keepdim=True)
+    prediction = SimpleNamespace(
+        embedding=embedding,
+        visible=torch.ones((1, SITES, 4), dtype=torch.bool),
+    )
+    address = np.asarray([[0, 0], [0, 1], [1, 0], [2, 1], [3, 0]], dtype=np.int64)
+    base = np.asarray([
+        [0., 10., 45., 140., np.inf],
+        [10., 0., 50., 145., np.inf],
+        [45., 50., 0., 95., np.inf],
+        [140., 145., 95., 0., np.inf],
+        [np.inf, np.inf, np.inf, np.inf, 0.],
+    ], dtype=np.float32)
+    loss_1x = geometry_loss(prediction, SimpleNamespace(geodesic_samples=[(address, base)]), [0])
+    loss_scaled = geometry_loss(prediction, SimpleNamespace(geodesic_samples=[(address, base * 3.7)]), [0])
+    loss_shrunk = geometry_loss(prediction, SimpleNamespace(geodesic_samples=[(address, base * 0.25)]), [0])
+    assert torch.isfinite(loss_1x)
+    assert torch.allclose(loss_1x, loss_scaled, atol=1e-5)
+    assert torch.allclose(loss_1x, loss_shrunk, atol=1e-5)
+
+
+def test_branch_contrast_loss_separates_branches():
+    raw = torch.randn((1, SITES, 3, 8), requires_grad=True)
+    embedding = raw / raw.norm(dim=-1, keepdim=True)
+    prediction = SimpleNamespace(
+        embedding=embedding,
+        visible=torch.ones((1, SITES, 3), dtype=torch.bool),
+    )
+    topology = torch.tensor([[[0, 0, 1], [0, 1, 2], [0, 2, 2], [0, -1, 1], [0, 0, 2], [0, 1, 2]]])
+    loss = reader_objective.branch_contrast_loss(prediction, topology)
+    loss.backward()
+    assert torch.isfinite(loss) and loss.item() > 0.
+    assert raw.grad is not None and torch.isfinite(raw.grad).all() and raw.grad.abs().sum() > 0.

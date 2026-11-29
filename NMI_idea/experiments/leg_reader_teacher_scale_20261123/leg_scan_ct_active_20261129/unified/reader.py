@@ -236,7 +236,7 @@ class UnifiedReader(nn.Module):
     """Bidirectional, factorized multi-hypothesis inference on acquired echoes."""
 
     def __init__(self, width=48, hypothesis_count=8, message_steps=SITES - 1, materials=True,
-                 dropout=.08, model_version='v2', geometry_version=None):
+                 dropout=.08, model_version='v2', geometry_version=None, spectrum=True):
         super().__init__()
         if width < 16 or hypothesis_count < 2 or message_steps < 1:
             raise ValueError('Reader needs nontrivial width, multiple hypotheses and evidence updates')
@@ -255,16 +255,23 @@ class UnifiedReader(nn.Module):
         # supplied by old weight bundles remain accepted for artifact loading.
         self.config = dict(width=width, hypothesis_count=hypothesis_count,
                            message_steps=message_steps, materials=materials, dropout=dropout,
-                           model_version=model_version, geometry_version=geometry_version)
+                           model_version=model_version, geometry_version=geometry_version,
+                           spectrum=bool(spectrum))
         node_width = LEGACY_NODE_WIDTH if model_version == 'v1' else NODE_WIDTH
         self.node = nn.Sequential(nn.Linear(node_width, width), nn.LayerNorm(width), nn.GELU(),
                                   nn.Linear(width, width))
         if model_version == 'v1':
             self.material_edge = nn.Linear(LEGACY_IPE_WIDTH, 1, bias=False)
+            self.material_message = None
+            self.material_gate = None
         else:
             self.material_edge = nn.Sequential(
                 nn.Linear(IPE_WIDTH, 16), nn.GELU(), nn.Linear(16, 1),
             )
+            self.material_message = nn.Sequential(
+                nn.Linear(IPE_WIDTH, width, bias=False), nn.LayerNorm(width),
+            )
+            self.material_gate = nn.Parameter(torch.full((width,), .15))
         self.graph = nn.Sequential(nn.Linear(2 * width + SPECTRAL_WIDTH, width), nn.LayerNorm(width), nn.GELU())
         self.graph_output = nn.Linear(width, width)
         self.link = nn.Linear(width, width // 2, bias=False)
@@ -276,7 +283,7 @@ class UnifiedReader(nn.Module):
         self.role_gain = nn.Parameter(torch.zeros(2))
         self.link_dustbin = nn.Parameter(torch.tensor(0.))
 
-    def _pack(self, prepared, visible, order, cue_mask, correlation):
+    def _pack(self, prepared, visible, order, cue_mask, correlation, *, stable=False):
         b, _, _, _, slots = visible.shape
         raw = visible.flatten(2)
         count = max(1, int(raw.sum(-1).max()))
@@ -321,6 +328,12 @@ class UnifiedReader(nn.Module):
                 phase.new_tensor(1.4),
             )
             self_ipe = absolute_ipe(phase, jacobian, variance, support, self_residual)
+            if self.training and not stable and self.config['materials']:
+                # Randomly drop absolute self_ipe per case during training so the
+                # reader relies primarily on deformation-invariant relative IPE
+                # and vascular graph topology instead of memorizing undeformed angles.
+                keep_self = (torch.rand((b, 1, 1, 1), device=self_ipe.device) >= .35).to(self_ipe)
+                self_ipe = self_ipe * keep_self
         anchor_ipe = relative_ipe(
             phase, prepared.anchor_phase[:, None, None, :], jacobian, anchor_jacobian,
             variance, anchor_variance, support & (anchor_used & prepared.anchor_support)[:, None, None],
@@ -351,7 +364,8 @@ class UnifiedReader(nn.Module):
         row_weight = burst_weight[batch, site, program] * phase.new_tensor([1., .46, .74])[frame] * keep
         return dict(
             address=address, keep=keep, feature=feature, phase=phase, jacobian=jacobian, variance=variance,
-            support=support, residual=residual, world=prepared.world[row], row_pose=prepared.pose[packet],
+            support=support, extrapolation_ramp=prepared.extrapolation_ramp[row], residual=residual,
+            world=prepared.world[row], row_pose=prepared.pose[packet],
             program=program, frame=frame, observed=order.gt(0).any(-1), cue_used=anchor_used,
             is_click=is_click, row_weight=row_weight, burst_weight=burst_weight,
             cue_world_distance=distance, request=torch.stack((torch.ones_like(query[..., 0]), query[..., 0]), -1),
@@ -387,19 +401,24 @@ class UnifiedReader(nn.Module):
         length = torch.where(same_site, 2. + within, (marker.square() + cross.square() + 4.).sqrt())
         geometry = -torch.where(same_site, distance / 8., distance / 19.)
         geometry = geometry - .19 * torch.cdist(probe - center, probe - center) / 16.
+        ipe = None
+        pair_conf = None
         if self.config['materials']:
             phase = x['phase'].reshape(b, n, -1)
             jac = x['jacobian'].reshape(b, n, phase.size(-1), 3)
             var = x['variance'].reshape(b, n, -1)
             valid = x['support'].reshape(b, n)
+            ramp = x['extrapolation_ramp'].reshape(b, n)
             sigma = x['residual'].reshape(b, n)
+            conf = valid.to(phase) * (1. - .75 * ramp.clamp(0., 1.))
+            pair_conf = conf[..., :, None] * conf[..., None, :]
             ipe = relative_ipe(
                 phase[..., :, None, :], phase[..., None, :, :], jac[..., :, None, :, :],
                 jac[..., None, :, :, :], var[..., :, None, :], var[..., None, :, :],
                 support & valid[..., :, None] & valid[..., None, :],
                 sigma[..., :, None], sigma[..., None, :], _exp_decay(marker, 180.),
             )
-            geometry = geometry + self.material_edge(ipe).squeeze(-1)
+            geometry = geometry + self.material_edge(ipe).squeeze(-1) * pair_conf
         z = _safe_unit(self.link(hidden.reshape(b, n, -1)))
         affinity = geometry + 2. * (z @ z.transpose(-1, -2))
         affinity = .5 * (affinity + affinity.transpose(-1, -2))
@@ -408,9 +427,13 @@ class UnifiedReader(nn.Module):
         sparse = torch.zeros_like(support).scatter(-1, top, True) & support
         sparse = sparse | sparse.transpose(-1, -2)
         conductance = affinity.sigmoid() * sparse
-        spectrum, diffusion = kirchhoff_spectrum(conductance, length)
-        posterior_link = affinity + 1.5 * diffusion
-        return posterior_link, support, spectrum.reshape(b, SITES, c, SPECTRAL_WIDTH)
+        if self.config.get('spectrum', True):
+            spectrum, diffusion = kirchhoff_spectrum(conductance, length)
+            posterior_link = affinity + 1.5 * diffusion
+        else:
+            spectrum = hidden.new_zeros((b, n, SPECTRAL_WIDTH))
+            posterior_link = affinity
+        return posterior_link, support, spectrum.reshape(b, SITES, c, SPECTRAL_WIDTH), ipe, pair_conf
 
     def _multi_hypothesis(self, node_role, hidden, link, support, x):
         b, _, c, _ = node_role.shape
@@ -472,10 +495,10 @@ class UnifiedReader(nn.Module):
         else:
             cue_mask = torch.as_tensor(cue_mask, dtype=torch.bool, device=order.device).broadcast_to((b,))
         visible = prepared.valid & order[..., None, None].gt(0)
-        x = self._pack(prepared, visible, order, cue_mask, correlation)
+        x = self._pack(prepared, visible, order, cue_mask, correlation, stable=stable)
         hidden = self.node(x['feature']) * x['keep'][..., None]
         b, s, c, h = hidden.shape
-        link, support, spectrum = self._evidence_graph(x, prepared, hidden)
+        link, support, spectrum, ipe, pair_conf = self._evidence_graph(x, prepared, hidden)
         n = s * c
         # Null residual removes the need to attach an unmatched echo to another vessel.
         values = hidden.reshape(b, n, h)
@@ -491,6 +514,12 @@ class UnifiedReader(nn.Module):
         null_logit = torch.zeros_like(edge_logit[..., :1])
         edge_probability = torch.cat((edge_logit, null_logit), dim=-1).softmax(-1)[..., :-1]
         message = (edge_probability @ values).reshape_as(hidden)
+        if ipe is not None and self.material_message is not None:
+            # Propagate confidence-attenuated relative material IPE vectors
+            # along learned edges, bounded by a LayerNorm + learnable gate.
+            pooled_ipe = torch.einsum('bij,bijk->bik', edge_probability * pair_conf, ipe)
+            gated = self.material_gate.tanh() * self.material_message(pooled_ipe).reshape_as(hidden)
+            message = message + gated
         graph = self.graph(torch.cat((hidden, message, spectrum), -1))
         embedded = F.dropout(graph, p=self.config['dropout'], training=self.training and not stable)
         embedding = self.graph_output(embedded) * x['keep'][..., None]

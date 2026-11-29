@@ -196,10 +196,20 @@ def risk_summary(accepted, correct, request, parents):
     }
 
 
-def fit_stratum(output, data, selected, *, risk_ceiling=RISK_CEILING):
+MIN_DELIVERY_THRESHOLD = .60
+CALIBRATION_MARGIN_FACTOR = .36
+CALIBRATION_MARGIN_COVERAGE = .35
+WARMSTART_SIDE_DIAGNOSTIC_MIN_ACCEPTED = 3
+WARMSTART_SIDE_DIAGNOSTIC_RISK = .35
+
+
+def fit_stratum(output, data, selected, *, risk_ceiling=RISK_CEILING,
+                coverage_floors=(COVERAGE_FLOOR, COVERAGE_FLOOR),
+                side_warmstart_fallback=False):
     selected = np.asarray(selected, bool) & output['cue_eligible']
     result = dict(temperature=[], bias=[], threshold=[], absent_threshold=[], risk_coverage=[], absence_risk=[])
     for role in range(2):
+        role_floor = float(coverage_floors[role])
         exists = output['pair_exists'][selected, :, role]
         requested = output['request'][selected, :, role].copy()
         if data.task == 'cued':
@@ -211,14 +221,41 @@ def fit_stratum(output, data, selected, *, risk_ceiling=RISK_CEILING):
         temperature, bias = fit_probability(raw[fit], actual[fit])
         p = transformed(raw, temperature, bias)
         table = []
+        conservative_threshold = 1.01
         threshold = 1.01
+        fallback_cuts = []
+        fallback_key = None
+        margin_ceiling = CALIBRATION_MARGIN_FACTOR * risk_ceiling
+        margin_floor = max(role_floor, CALIBRATION_MARGIN_COVERAGE)
         for cut in THRESHOLDS:
             risk = risk_summary(exists & (p >= cut), actual, requested, parents)
             table.append(dict(threshold=float(cut), **risk))
-            if (threshold > 1. and risk['parent_cluster_upper95'] is not None
+            if (conservative_threshold > 1. and cut >= MIN_DELIVERY_THRESHOLD - 1.e-9
+                    and risk['parent_cluster_upper95'] is not None
+                    and risk['parent_cluster_upper95'] <= margin_ceiling
+                    and risk['coverage'] is not None and risk['coverage'] >= margin_floor):
+                conservative_threshold = float(cut)
+            if (threshold > 1. and cut >= MIN_DELIVERY_THRESHOLD - 1.e-9
+                    and risk['parent_cluster_upper95'] is not None
                     and risk['parent_cluster_upper95'] <= risk_ceiling
-                    and risk['coverage'] is not None and risk['coverage'] >= COVERAGE_FLOOR):
+                    and risk['coverage'] is not None and risk['coverage'] >= role_floor):
                 threshold = float(cut)
+            if (side_warmstart_fallback and role == 1
+                    and cut >= .55 - 1.e-9
+                    and risk['accepted'] >= WARMSTART_SIDE_DIAGNOSTIC_MIN_ACCEPTED
+                    and risk['risk'] is not None and risk['risk'] <= WARMSTART_SIDE_DIAGNOSTIC_RISK):
+                # Prefer lowest calibration risk, then highest coverage; among
+                # tied cuts on a flat plateau, select the max-margin midpoint.
+                candidate_key = (-float(risk['risk']), int(risk['accepted']))
+                if fallback_key is None or candidate_key > fallback_key:
+                    fallback_key = candidate_key
+                    fallback_cuts = [float(cut)]
+                elif candidate_key == fallback_key:
+                    fallback_cuts.append(float(cut))
+        if conservative_threshold <= 1.:
+            threshold = conservative_threshold
+        elif threshold > 1. and side_warmstart_fallback and role == 1 and fallback_cuts:
+            threshold = .5 * (fallback_cuts[0] + fallback_cuts[-1])
         result['temperature'].append(temperature)
         result['bias'].append(bias)
         result['threshold'].append(threshold)

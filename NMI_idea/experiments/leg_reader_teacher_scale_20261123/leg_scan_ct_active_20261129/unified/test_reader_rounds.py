@@ -31,18 +31,24 @@ def test_round_modes_and_calibration_isolation():
 
 
 def test_warmstart_protects_old_addresses_and_checks_side_coverage():
-    role = {'delivery': {'parent_cluster_upper95': .26, 'coverage': .31}}
-    result = dict(risk={'main': role, 'side': role},
+    main_role = {'delivery': {'parent_cluster_upper95': .26, 'coverage': .31, 'risk': .12}}
+    side_role = {'delivery': {'parent_cluster_upper95': .66, 'coverage': .09, 'risk': .25}}
+    result = dict(risk={'main': main_role, 'side': side_role},
                   old_address={'active_vs_repeat': {'net': 63, 'paired_parent_ci95': [.01, .04]},
                                'active_vs_before': {'net': -18}},
                   paired_route_delta={'net': 0, 'paired_parent_ci95': [0., 0.]})
     plan = RoundPlan()
-    assert reader_cell_criteria(result, 'full:0', plan) == {'bounded_risk': True, 'old_address': False}
+    assert reader_cell_criteria(result, 'full:0', plan) == {
+        'bounded_risk': True, 'side_warmstart_unlocked': True, 'old_address': False,
+    }
     result['old_address']['active_vs_before']['net'] = 2
-    assert reader_cell_criteria(result, 'full:0', plan) == {'bounded_risk': True, 'old_address': True}
+    assert reader_cell_criteria(result, 'full:0', plan) == {
+        'bounded_risk': True, 'side_warmstart_unlocked': True, 'old_address': True,
+    }
+    # Final release remains strictly bound to <= 0.20 and >= 0.25 on both main and side.
     assert not reader_cell_criteria(result, 'full:0', RoundPlan(2, 2))['bounded_risk']
-    result['risk']['side'] = {'delivery': {'parent_cluster_upper95': None, 'coverage': 0.}}
-    assert not reader_cell_criteria(result, 'full:0', plan)['bounded_risk']
+    result['risk']['side'] = {'delivery': {'parent_cluster_upper95': None, 'coverage': 0., 'risk': None}}
+    assert not reader_cell_criteria(result, 'full:0', plan)['side_warmstart_unlocked']
 
 
 def test_material_warmstart_and_release_require_their_own_evidence():

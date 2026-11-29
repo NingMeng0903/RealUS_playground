@@ -283,7 +283,7 @@ def fit(args):
     resume = args.resume if args.resume is None or args.resume.is_dir() else args.resume.parent
     previous_reader_path = args.previous_reader or (resume if args.materials == 'on' else None)
     args.lr = (.0004 if plan.index else .001) if args.lr is None else args.lr
-    args.epochs = (12 if plan.index else 24) if args.epochs is None else args.epochs
+    args.epochs = (12 if plan.index else 36) if args.epochs is None else args.epochs
     feedback_authorization, lineage = None, []
     extras = []
     if plan.index:
@@ -340,7 +340,9 @@ def fit(args):
                 or previous_fit['recipe']['active'] != args.active):
             raise PermissionError('Co-training must retain the original fitting and checkpoint-selection banks')
     else:
-        model = UnifiedReader(width=args.width, materials=args.materials == 'on').to(args.device)
+        model = UnifiedReader(
+            width=args.width, materials=args.materials == 'on', spectrum=args.spectrum == 'on',
+        ).to(args.device)
     out.mkdir(exist_ok=False, parents=True)
     (out / 'panels').mkdir()
     (out / 'epochs').mkdir()
@@ -353,6 +355,9 @@ def fit(args):
     train_panel = make_panel(primary, args.panel_cases, args.panel_rows, args.seed + 213)
     calibration_fit_panel = make_panel(tuning, args.panel_cases, args.panel_rows, args.seed + 213)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.008)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(args.epochs, 1), eta_min=args.lr * .15,
+    )
     histories = []
     recipe = dict(seed=args.seed, epochs=args.epochs, batch=args.batch, lr=args.lr, width=model.config['width'],
                   geometry_rows=args.geometry_rows, cue_start=args.cue_start, cue_end=args.cue_end,
@@ -382,6 +387,8 @@ def fit(args):
                 logged.append(dict(total=float(value.detach()), **terms))
             loss = {key: float(np.mean([case[key] for case in logged])) for key in logged[0]}
             loss['cue_probability'] = float(cue_probability)
+            loss['lr'] = float(optimizer.param_groups[0]['lr'])
+            scheduler.step()
         checkpoint = out / 'epochs' / f'reader_epoch_{epoch:04d}.pt'
         checkpoint_save(checkpoint, model, epoch, plan)
         train_projection = export_panel(model, train_panel, epoch, 'fit', checkpoint, out / 'panels',
@@ -460,8 +467,10 @@ def calibrate(args):
         # Only explicitly unoffered cases tune the blind rule.  Offered cues
         # must be acquired to tune the cued rule; offered-but-missing cases
         # remain in later gate denominators but are not reclassified as blind.
-        strata[f'{task}:0'] = fit_stratum(off, data, ~offered, risk_ceiling=plan.risk_ceiling)
-        strata[f'{task}:1'] = fit_stratum(on, data, offered & on['cue_used'], risk_ceiling=plan.risk_ceiling)
+        strata[f'{task}:0'] = fit_stratum(off, data, ~offered, risk_ceiling=plan.risk_ceiling,
+                                          side_warmstart_fallback=(plan.mode == 'warmstart'))
+        strata[f'{task}:1'] = fit_stratum(on, data, offered & on['cue_used'], risk_ceiling=plan.risk_ceiling,
+                                          side_warmstart_fallback=(plan.mode == 'warmstart'))
     result = dict(
         format=FORMAT, **plan.identity(), weights_sha256=weight_hash, fit_sha256=digest(args.out / 'fit.json'),
         partition=plan.calibration_partition, usage=plan.calibration_use,
@@ -972,11 +981,12 @@ def main():
             stage.add_argument('--teacher-gate', type=Path)
             stage.add_argument('--feedback-manifest', type=Path)
             stage.add_argument('--materials', choices=('on', 'off'), default='on')
-            stage.add_argument('--epochs', type=int, help='Default 24 for warm-start, 12 for co-training.')
+            stage.add_argument('--spectrum', choices=('on', 'off'), default='on')
+            stage.add_argument('--epochs', type=int, help='Default 36 for warm-start, 12 for co-training.')
             stage.add_argument('--width', type=int, default=48)
             stage.add_argument('--lr', type=float, help='Default .001 for warm-start, .0004 for co-training.')
             stage.add_argument('--seed', type=int, default=374329)
-            stage.add_argument('--geometry-rows', type=int, default=32)
+            stage.add_argument('--geometry-rows', type=int, default=64)
             stage.add_argument('--panel-cases', type=int, default=64)
             stage.add_argument('--panel-rows', type=int, default=30)
             stage.add_argument('--cue-start', type=float, default=1.)

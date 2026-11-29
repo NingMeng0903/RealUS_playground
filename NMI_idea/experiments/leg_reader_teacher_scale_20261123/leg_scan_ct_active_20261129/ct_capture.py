@@ -58,13 +58,13 @@ QUERY_NODES = (941, 942, 940)
 QUERY_SITE = np.array([0, 3, 0])
 OTHER_QUERY = (2, 0, 0)
 K = 16
-# The width expands from the near field to the lateral field stop.
-# The deeper preset admits proximal windows through a larger cross-section.
-MAX_LATERAL = 41.
+# Linear vascular ultrasound transducer: 5.0 cm constant aperture width
+# (+/- 25 mm lateral) with 7.5 cm imaging depth preset for lower-limb vessels.
+MAX_LATERAL = 25.
 MIN_DEPTH = 3.
-MAX_DEPTH = 112.
-MIN_LATERAL = 11.
-BEAM_ANGLE = np.deg2rad(41.)
+MAX_DEPTH = 75.
+MIN_LATERAL = 25.
+BEAM_ANGLE = 0.
 FRAME_SHAPE = (len(SITE_Y), len(ACTIONS), 3)
 CUE_ANGLES = np.array([48., 78., 22., -8., 108.])
 ACTION_COST = np.array([0., 1., 1.38, 1.38, 1.62], dtype=np.float32)

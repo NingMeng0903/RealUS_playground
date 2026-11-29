@@ -62,15 +62,16 @@ class Action:
 
 # Every material offset or force profile here is sent to the forward model. A
 # current-site measurement is relative to that site's last executed contact.
+# Window offsets are matched to the 5.0 cm linear transducer footprint.
 ACTIONS = (
     Action("commit", "commit"),
     Action("advance", "advance"),
     Action("repeat", "current"),
     Action("compress", "current", force=GRADED_FORCE),
-    Action("window_minus_14", "current", azimuth_deg=-14., tilt_deg=-11.),
-    Action("window_plus_14", "current", azimuth_deg=14., tilt_deg=11.),
-    Action("window_minus_30", "current", azimuth_deg=-30., tilt_deg=-20.),
-    Action("window_plus_30", "current", azimuth_deg=30., tilt_deg=20.),
+    Action("window_minus_14", "current", azimuth_deg=-9., tilt_deg=-6.),
+    Action("window_plus_14", "current", azimuth_deg=9., tilt_deg=6.),
+    Action("window_minus_30", "current", azimuth_deg=-18., tilt_deg=-12.),
+    Action("window_plus_30", "current", azimuth_deg=18., tilt_deg=12.),
     Action("trace_proximal_5", "current", height_mm=5.),
     Action("trace_distal_5", "current", height_mm=-5.),
     Action("trace_proximal_12", "current", height_mm=12.),
@@ -78,10 +79,16 @@ ACTIONS = (
     Action("tilt_minus", "current", tilt_deg=-8.),
     Action("tilt_plus", "current", tilt_deg=8.),
     Action("revisit", "previous"),
-    Action("revisit_minus", "previous", azimuth_deg=-14., tilt_deg=-11.),
-    Action("revisit_plus", "previous", azimuth_deg=14., tilt_deg=11.),
+    Action("revisit_minus", "previous", azimuth_deg=-9., tilt_deg=-6.),
+    Action("revisit_plus", "previous", azimuth_deg=9., tilt_deg=6.),
 )
 STOP, ADVANCE, REPEAT, COMPRESS = range(4)
+PRESCAN_OFFSETS = (
+    (5, 16., 8.),    # window_plus_14
+    (4, -16., -8.),  # window_minus_14
+    (7, 34., 14.),   # window_plus_30
+    (6, -34., -14.), # window_minus_30
+)
 ACTION_VECTORS = np.stack([command.vector for command in ACTIONS])
 
 
@@ -236,10 +243,10 @@ def information_proxy(world, addresses, weights, plans, current):
             continue
         local = (positions - plan.contact.aperture) @ plan.contact.axes
         lateral, axial, depth = local.T
-        width = np.clip(11. + depth * .87, 11., 41.)
+        width = 25.
         aperture = np.clip((width - abs(lateral)) / 10., -8., 8.)
         probability = np.exp(-.5 * (axial / 12.) ** 2) / (1. + np.exp(-aperture))
-        probability *= (depth >= 3.) & (depth <= 112.)
+        probability *= (depth >= 3.) & (depth <= 75.)
         proxy[action, 0] = max(0., entropy(distribution @ probability) - distribution @ entropy(probability))
         proxy[action, 1] = np.ptp(probability)
     return proxy
@@ -349,6 +356,18 @@ class SurfaceEpisode:
         self._state = None
         self.done = False
         self._execute(ADVANCE, initial=True)
+        if self.offer_cue and not self.public["cue_valid"] and not self.done:
+            # Bounded public circumferential prescan at station 0 for one-click
+            # clinical handoff: every sweep step pays real travel, rotation,
+            # and ECG budget, stopping on the first acquired frame where the
+            # handoff click lands. Blind-start episodes never run this sweep.
+            h0, az0 = float(self.heights[0]), float(self.azimuths[0])
+            for action_idx, daz, dtilt in PRESCAN_OFFSETS:
+                if self.public["cue_valid"] or self.done:
+                    break
+                if np.count_nonzero(self.order[0]) >= PACKETS:
+                    break
+                self._execute(action_idx, initial=True, target_material=(h0, az0 + daz, dtilt))
         if self.offer_cue and not self.public["cue_valid"]:
             self.done = True
 
@@ -359,7 +378,7 @@ class SurfaceEpisode:
             self._contacts[material] = tilt_contact(contact, tilt) if tilt else contact
         return self._contacts[material]
 
-    def _plan(self, action):
+    def _plan(self, action, *, target_material=None):
         command = ACTIONS[action]
         if action == STOP:
             return None
@@ -374,7 +393,10 @@ class SurfaceEpisode:
                 return None
             origin = self.latest[site]
         h, theta, tilt = origin
-        destination = (h + command.height_mm, theta + command.azimuth_deg, tilt + command.tilt_deg)
+        if target_material is not None:
+            destination = tuple(float(v) for v in target_material)
+        else:
+            destination = (h + command.height_mm, theta + command.azimuth_deg, tilt + command.tilt_deg)
         if (abs(destination[0] - self.heights[site]) > 21.
                 or abs(destination[1] - self.azimuths[site]) > 66. or abs(destination[2]) > 32.):
             return None
@@ -418,11 +440,12 @@ class SurfaceEpisode:
             self._plan_cache = tuple(plans)
         return self._plan_cache
 
-    def _execute(self, action, *, initial=False, synchronized_gate=None):
-        plan = self.plans()[action]
+    def _execute(self, action, *, initial=False, synchronized_gate=None, target_material=None):
+        plan = self._plan(action, target_material=target_material) if target_material is not None else self.plans()[action]
         if plan is None:
             if initial:
-                self.done = True
+                if target_material is None:
+                    self.done = True
                 return
             raise ValueError("Action was not legal in the public motion plan")
         if synchronized_gate is not None:
@@ -487,7 +510,7 @@ class SurfaceEpisode:
         self.latest[site] = plan.material
         self.public["motion_mm"][index] = plan.distance
         self._prediction = self._state = self._plan_cache = None
-        if initial and self.offer_cue:
+        if initial and self.offer_cue and not self.public["cue_valid"]:
             key = site, slot, 0
             found = np.flatnonzero(self.private["target_mask"][key] & (self.private["error_mm"][key] < 6.))
             if len(found):

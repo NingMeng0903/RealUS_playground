@@ -148,8 +148,9 @@ def advance_common(episode, rng, *, diversify):
     for _ in range(env.SITES):
         if episode.location < 0:
             return
+        can_review = np.count_nonzero(episode.order[episode.location]) <= env.PACKETS - 2
         eligible_site = episode.location >= scheduled - 1 and ambiguous_view(episode)
-        if eligible_site or episode.location == scheduled:
+        if can_review and (eligible_site or episode.location == scheduled):
             return
         # This choice can use the motion menu and a seeded schedule only.
         if diversify and episode.location < env.SITES - 1 and rng.random() < .43:
