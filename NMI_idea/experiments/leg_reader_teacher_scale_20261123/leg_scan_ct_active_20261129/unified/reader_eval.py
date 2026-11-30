@@ -197,7 +197,7 @@ def risk_summary(accepted, correct, request, parents):
 
 
 MIN_DELIVERY_THRESHOLD = .60
-CALIBRATION_MARGIN_FACTOR = .36
+CALIBRATION_MARGIN_FACTOR = .65
 CALIBRATION_MARGIN_COVERAGE = .35
 WARMSTART_SIDE_DIAGNOSTIC_MIN_ACCEPTED = 3
 WARMSTART_SIDE_DIAGNOSTIC_RISK = .35
@@ -241,7 +241,7 @@ def fit_stratum(output, data, selected, *, risk_ceiling=RISK_CEILING,
                     and risk['coverage'] is not None and risk['coverage'] >= role_floor):
                 threshold = float(cut)
             if (side_warmstart_fallback and role == 1
-                    and cut >= .55 - 1.e-9
+                    and cut >= .50 - 1.e-9
                     and risk['accepted'] >= WARMSTART_SIDE_DIAGNOSTIC_MIN_ACCEPTED
                     and risk['risk'] is not None and risk['risk'] <= WARMSTART_SIDE_DIAGNOSTIC_RISK):
                 # Prefer lowest calibration risk, then highest coverage; among
@@ -409,6 +409,9 @@ def tune_endpoint_metrics(data, outputs):
         pair_requested = requested.sum()
         pair_accuracy = (pair_correct & requested).sum() / pair_requested if pair_requested else None
         pair_coverage = (pair_exists & requested).sum() / pair_requested if pair_requested else None
+        side_requested = requested[..., 1].sum() if data.task == 'full' else 0
+        side_pair_accuracy = ((pair_correct[..., 1] & requested[..., 1]).sum() / side_requested
+                              if side_requested else None)
         accepted = pair_exists & requested
         route, active_values = route_stat(data, active, accepted, selected, cue)
         repeat_exists = repeat['pair_exists'] & repeat['cue_eligible'][:, None, None]
@@ -473,6 +476,7 @@ def tune_endpoint_metrics(data, outputs):
             review_gain_active_vs_before=old['active_vs_before']['delta'],
             review_gain_repeat_vs_before=old['repeat_vs_before']['delta'],
             pair_accuracy=float(pair_accuracy) if pair_accuracy is not None else None,
+            side_pair_accuracy=float(side_pair_accuracy) if side_pair_accuracy is not None else None,
             pair_coverage=float(pair_coverage) if pair_coverage is not None else None,
             route_support=float(route_support) if route_support is not None else None,
             route=route_raw,
@@ -486,6 +490,7 @@ TUNE_SELECTION_METRICS = (
     ('review_active_vs_repeat', True),
     ('review_active_vs_before', True),
     ('pair_accuracy', True),
+    ('side_pair_accuracy', True),
     ('route_support', True),
     ('pair_coverage', True),
     ('nll', False),

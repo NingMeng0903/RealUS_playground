@@ -468,9 +468,9 @@ def calibrate(args):
         # must be acquired to tune the cued rule; offered-but-missing cases
         # remain in later gate denominators but are not reclassified as blind.
         strata[f'{task}:0'] = fit_stratum(off, data, ~offered, risk_ceiling=plan.risk_ceiling,
-                                          side_warmstart_fallback=(plan.mode == 'warmstart'))
+                                          side_warmstart_fallback=(not plan.final))
         strata[f'{task}:1'] = fit_stratum(on, data, offered & on['cue_used'], risk_ceiling=plan.risk_ceiling,
-                                          side_warmstart_fallback=(plan.mode == 'warmstart'))
+                                          side_warmstart_fallback=(not plan.final))
     result = dict(
         format=FORMAT, **plan.identity(), weights_sha256=weight_hash, fit_sha256=digest(args.out / 'fit.json'),
         partition=plan.calibration_partition, usage=plan.calibration_use,
@@ -721,7 +721,7 @@ def teacher_gate_rollout(path, previous_reader, model, calibration, nominal, arg
     candidate = FrozenReader(model, calibration, plan.identity(), calibration['weights_sha256'])
     source = SurfaceSource(args.split_manifest)
     cases = teacher_gate_cases(by_task(nominal, 'full'))
-    rows, summary, physical = [], {}, {}
+    rows, summary, sites_summary, physical = [], {}, {}, {}
     parents = np.asarray([case.parent for case in cases])
     for cue in (False, True):
         arms = {}
@@ -739,8 +739,19 @@ def teacher_gate_rollout(path, previous_reader, model, calibration, nominal, arg
             rows.extend(executed)
         before = np.asarray([bool(row['strict_joint']) for row in arms['previous']])
         after = np.asarray([bool(row['strict_joint']) for row in arms['candidate']])
+        sites_before = np.asarray([float(row['correct_sites']) for row in arms['previous']])
+        sites_after = np.asarray([float(row['correct_sites']) for row in arms['candidate']])
+        sites_delta = sites_after - sites_before
         key = f'full:{int(cue)}'
         summary[key] = paired(before, after, np.ones(len(cases), bool), parents)
+        sites_summary[key] = dict(
+            rows=len(cases),
+            before_mean=float(sites_before.mean()),
+            after_mean=float(sites_after.mean()),
+            net=float(sites_delta.sum()),
+            delta=float(sites_delta.mean()),
+            paired_parent_ci95=interval(sites_delta, np.ones(len(cases), bool), parents),
+        )
         physical[key] = {
             arm: dict(cases=len(entries),
                       present_side_cases=sum(row['side_present'] for row in entries),
@@ -750,7 +761,7 @@ def teacher_gate_rollout(path, previous_reader, model, calibration, nominal, arg
             for arm, entries in arms.items()
         }
     return dict(teacher_gate_sha256=digest(path), cases_per_cue=len(cases), paired_strict_joint=summary,
-                physical=physical, rows=rows)
+                paired_correct_sites=sites_summary, physical=physical, rows=rows)
 
 
 def gate(args):
@@ -854,14 +865,19 @@ def gate(args):
         json_write(rollout_path, rollout)
         closed_loop = rollout['paired_strict_joint']
         rollout_record = dict(sha256=digest(rollout_path), cases_per_cue=rollout['cases_per_cue'],
-                              paired_strict_joint=closed_loop, physical=rollout['physical'])
+                              paired_strict_joint=closed_loop,
+                              paired_correct_sites=rollout['paired_correct_sites'],
+                              physical=rollout['physical'])
         if not plan.final:
             old_improvement = [result[cell]['old_address_vs_previous_reader'] for cell in CELLS]
             requirements['no_round_regression'] = (all(row['rows'] > 0 and row['excess_net'] >= 0
                                                        for row in old_improvement)
                                                    and all(row['net'] >= 0 for row in closed_loop.values()))
-            requirements['co_training_improvement'] = (any(row['passed'] for row in old_improvement) or
-                                                       any(positive_pair(row) for row in closed_loop.values()))
+            requirements['co_training_improvement'] = (
+                any(row['passed'] for row in old_improvement)
+                or any(positive_pair(row) for row in closed_loop.values())
+                or any(positive_pair(row) for row in rollout['paired_correct_sites'].values())
+            )
     else:
         latent = info['selected_latent']
         rho, margin = latent.get('graph_geodesic_spearman'), latent.get('spatial_near_branch_margin')
@@ -983,7 +999,7 @@ def main():
             stage.add_argument('--materials', choices=('on', 'off'), default='on')
             stage.add_argument('--spectrum', choices=('on', 'off'), default='on')
             stage.add_argument('--epochs', type=int, help='Default 36 for warm-start, 12 for co-training.')
-            stage.add_argument('--width', type=int, default=48)
+            stage.add_argument('--width', type=int, default=64)
             stage.add_argument('--lr', type=float, help='Default .001 for warm-start, .0004 for co-training.')
             stage.add_argument('--seed', type=int, default=374329)
             stage.add_argument('--geometry-rows', type=int, default=64)

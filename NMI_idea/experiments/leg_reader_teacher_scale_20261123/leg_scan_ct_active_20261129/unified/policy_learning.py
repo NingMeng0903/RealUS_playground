@@ -128,6 +128,7 @@ class Step:
     teacher_decision: bool
     disclosed: bool
     public_continuation: bool = False
+    oracle_guided: bool = False
 
 
 @dataclass
@@ -186,16 +187,126 @@ class ExpertPolicy:
     @torch.no_grad()
     def output(self, history, privilege, disclosed):
         flags = torch.full((1, len(history)), disclosed, device=self.device, dtype=torch.bool)
-        privileged = np.zeros((1, len(history), PRIV_DIM), dtype=np.float32)
-        privileged[0, -1] = privilege
+        if isinstance(privilege, (list, tuple)):
+            privileged = np.stack(privilege, axis=0)[None].astype(np.float32)
+        elif np.asarray(privilege).ndim == 2:
+            privileged = np.asarray(privilege, dtype=np.float32)[None]
+        else:
+            privileged = np.zeros((1, len(history), PRIV_DIM), dtype=np.float32)
+            privileged[0, -1] = privilege
         logits, latent = self.model(*state_tensors(history, self.device), tensor(privileged, self.device), flags)
         legal = torch.as_tensor(history[-1].legal, device=self.device)
         probability = masked_logits(logits[0, -1], legal).softmax(-1)
         return array(probability), array(latent[0, -1])
 
 
-def run_episode(env, actor, rng, *, source, expert=None, a2d_public_rollin=False, privileged_dropout=0., stochastic=True):
-    history, steps = [], []
+def privileged_active_action(env, state):
+    """Training-only 100%-legal active-search guide over the 17 public actions.
+
+    Never teleports or bypasses contact physics.  Used only to warm-start the
+    privileged Teacher in early Stage 2 iterations before A2D distillation.
+    """
+    from .policy_env import ADVANCE, COMPRESS, PACKETS, REPEAT
+
+    plans = env.plans()
+    at = env.location
+    priv = env.privilege()
+    # Unpack appended station-local geometric offsets (last 8 entries of PRIV_DIM=36).
+    main_dh, main_sin, main_cos, has_main, has_side, junc_dh, junc_sin, junc_cos = priv[-8:]
+    visited = {tuple(np.round(entry["material"], 1)) for entry in env.physical_log if entry["station"] == at}
+    compressed_here = any(entry["station"] == at and entry["action"] == "compress" for entry in env.physical_log)
+    packets_here = int(np.count_nonzero(env.order[at]))
+    h_cur, az_cur, _ = env.material
+
+    def pick_best_physical(*, want_side=False, target_dh_mm=0., target_daz_deg=0.):
+        best_act, best_key = None, None
+        # On 6.5 mm cued corridors, avoid axial jumps (±6/±18 mm) and large
+        # elevation tilts (±8°/±12°) that shift y past adjacent stations and
+        # break the contiguous 0 < gap <= 12 mm prefix ordering.
+        candidates = (4, 5) if env.case.task == "cued" else range(4, 14)
+        for idx in candidates:  # window, trace, tilt (all legal current-site moves)
+            plan = plans[idx]
+            if plan is None:
+                continue
+            mat_key = tuple(np.round(plan.material, 1))
+            if mat_key in visited:
+                continue
+            raw = env.engine.frame(plan.contact)
+            if want_side:
+                is_s = (raw.label == env.side) & (~raw.shadow)
+                near = np.linalg.norm(raw.points - env.junction, axis=1) < 24. if len(raw.points) else np.zeros(0, bool)
+                hit = int((is_s & near).any())
+                # Prefer actions that both hit the side junction cleanly and move closer axially/angularly.
+                dh_after = (env.heights[at] + target_dh_mm) - plan.material[0]
+                az_after = ((az_cur + target_daz_deg) - plan.material[1] + 180.) % 360. - 180.
+                dist = (dh_after / 18.) ** 2 + (az_after / 18.) ** 2
+                key = (hit, -dist)
+            else:
+                is_m = (raw.label == env.target) & (~raw.shadow)
+                hit = int(is_m.any())
+                lat_pen = float(np.abs(raw.local[is_m, 0]).min()) / 25. if hit else 2.0
+                if env.case.task == "cued" and hit:
+                    # Keep the beam's target echo aligned with the station's nominal y.
+                    nominal_y = float(env.public["site_center_neutral"][at, 1])
+                    y_drift = float(np.abs(raw.points[is_m, 1] - nominal_y).min())
+                    in_order = int(y_drift <= 4.5)
+                    key = (hit, in_order, -y_drift / 6.5, -lat_pen)
+                else:
+                    dh_after = (h_cur + target_dh_mm) - plan.material[0]
+                    az_after = ((az_cur + target_daz_deg) - plan.material[1] + 180.) % 360. - 180.
+                    dist = (dh_after / 18.) ** 2 + (az_after / 16.) ** 2
+                    key = (hit, -lat_pen, -dist)
+            if best_key is None or key > best_key:
+                best_key, best_act = key, idx
+        return best_act
+
+    # 1. If current station lacks a clean main pair, steer toward the main vessel.
+    if has_main < .5 and packets_here < PACKETS:
+        daz_deg = float(np.rad2deg(np.arctan2(main_sin, main_cos)))
+        choice = pick_best_physical(want_side=False, target_dh_mm=float(main_dh) * 40., target_daz_deg=daz_deg)
+        if choice is not None:
+            return choice
+
+    # 2. At query_site on full-leg tasks, actively seek the side junction or
+    #    acquire a second distinct view to verify structural absence.
+    if env.case.task == "full" and env.side_enabled and at == env.query_site and packets_here < PACKETS:
+        if env.side_present and has_side < .5:
+            jdaz_deg = float(np.rad2deg(np.arctan2(junc_sin, junc_cos)))
+            choice = pick_best_physical(want_side=True, target_dh_mm=float(junc_dh) * 40., target_daz_deg=jdaz_deg)
+            if choice is not None:
+                return choice
+        elif not env.side_present and packets_here < 2:
+            for idx in (10, 11, 5, 4):  # trace ±18 mm, window ±9°
+                if plans[idx] is not None and tuple(np.round(plans[idx].material, 1)) not in visited:
+                    return idx
+
+    # 3. If clean main exists physically but reader is still unsure, run zero-drift
+    #    compression/repeat first (preserving ordered prefix on 6.5 mm cued
+    #    corridors), and only tilt/window if still unresolved.
+    dec = env.reader.decision(env.prediction())
+    main_accepted = bool(dec["accepted"][0, at, 0].item())
+    main_prob = float(dec["probability"][0, at, 0].item())
+    repeated_here = any(entry["station"] == at and entry["action"] == "repeat" for entry in env.physical_log)
+    if has_main >= .5 and (not main_accepted or (env.case.task == "full" and main_prob < .80)) and packets_here < min(PACKETS, 3):
+        if env.case.task == "cued":
+            if not repeated_here and plans[REPEAT] is not None:
+                return REPEAT
+        else:
+            if not compressed_here and plans[COMPRESS] is not None:
+                return COMPRESS
+            for idx in (5, 4, 12, 13):
+                if plans[idx] is not None and tuple(np.round(plans[idx].material, 1)) not in visited:
+                    return idx
+
+    # 4. Otherwise advance down the leg, or stop when all six stations are covered.
+    if plans[ADVANCE] is not None:
+        return ADVANCE
+    return STOP
+
+
+def run_episode(env, actor, rng, *, source, expert=None, a2d_public_rollin=False,
+                privileged_dropout=0., stochastic=True, oracle_guide=False):
+    history, priv_history, steps = [], [], []
     # A single privileged intervention can seed a post-intervention public
     # continuation. Other teacher episodes train the full teacher.
     intervention = min(MAX_STEPS - 1, int(rng.geometric(.25)) - 1) if a2d_public_rollin else -1
@@ -204,23 +315,33 @@ def run_episode(env, actor, rng, *, source, expert=None, a2d_public_rollin=False
         state = env.observe()
         privilege = env.privilege()
         history.append(state)
+        priv_history.append(privilege)
         teacher_decision = expert is not None and (not a2d_public_rollin or len(steps) == intervention)
-        disclosed = bool(teacher_decision and rng.random() >= privileged_dropout)
+        disclosed = bool(teacher_decision and (oracle_guide or rng.random() >= privileged_dropout))
         # Only steps strictly after the privileged intervention are public
         # continuations.  Their future return therefore contains no hidden
         # intervention, making the public Q/V replay portable and supported.
         public_continuation = bool(a2d_public_rollin and intervention_seen and not teacher_decision)
+        guided = False
         if teacher_decision:
             intervention_seen = True
-            probabilities, _ = expert.output(history, privilege, disclosed)
+            probabilities, _ = expert.output(history, priv_history, disclosed)
+            if oracle_guide and state.legal[privileged_active_action(env, state)]:
+                action = int(privileged_active_action(env, state))
+                guided = True
+            else:
+                probabilities = probabilities.astype(np.float64)
+                probabilities /= probabilities.sum()
+                action = int(rng.choice(ACTION_COUNT, p=probabilities)) if stochastic else int(np.argmax(probabilities))
         else:
             probabilities, _ = actor.output(history)
-        probabilities = probabilities.astype(np.float64)
-        probabilities /= probabilities.sum()
-        action = int(rng.choice(ACTION_COUNT, p=probabilities)) if stochastic else int(np.argmax(probabilities))
+            probabilities = probabilities.astype(np.float64)
+            probabilities /= probabilities.sum()
+            action = int(rng.choice(ACTION_COUNT, p=probabilities)) if stochastic else int(np.argmax(probabilities))
+        prob_a = float(probabilities[action]) if not guided else float(max(probabilities[action], 1.e-6))
         reward = env.step(action)
-        steps.append(Step(state, privilege, action, reward, math.log(max(probabilities[action], 1.e-12)),
-                          teacher_decision, disclosed, public_continuation))
+        steps.append(Step(state, privilege, action, reward, math.log(max(prob_a, 1.e-12)),
+                          teacher_decision, disclosed, public_continuation, guided))
     result = env.state_record()
     result["base_return"] = float(sum(step.reward.base for step in steps))
     result["shaped_return"] = float(sum(step.reward.total for step in steps))
@@ -279,7 +400,7 @@ def pack(transitions, device):
     legal[..., STOP] = True
     privilege = np.zeros((n, length, PRIV_DIM), np.float32)
     disclosed = np.zeros((n, length), bool)
-    actions, rewards, discount, terminal, old, teacher, future, selection = ([] for _ in range(8))
+    actions, rewards, discount, terminal, old, teacher, future, selection, oracle = ([] for _ in range(9))
     for row, (episode, step_index) in enumerate(transitions):
         for time, step in enumerate(episode.steps[:step_index + 2]):
             observation = step.observation
@@ -298,11 +419,13 @@ def pack(transitions, device):
         teacher.append(step.teacher_decision)
         future.append(episode.returns()[step_index])
         selection.append(step_index)
+        oracle.append(getattr(step, "oracle_guided", False))
     inputs = tensor(common, device), tensor(hypothesis, device), torch.tensor(represented, device=device)
     return (inputs, torch.tensor(legal, device=device), tensor(privilege, device), torch.tensor(disclosed, device=device),
             torch.tensor(actions, device=device), tensor(rewards, device), tensor(discount, device),
             torch.tensor(terminal, device=device), tensor(old, device), torch.tensor(teacher, device=device),
-            tensor(future, device), torch.arange(n, device=device), torch.tensor(selection, device=device))
+            tensor(future, device), torch.arange(n, device=device), torch.tensor(selection, device=device),
+            torch.tensor(oracle, device=device))
 
 
 def kl_divergence(first, second):
@@ -342,7 +465,7 @@ def clip_step(loss, optimizer, model):
 
 def fit_teacher_batch(projected, expert, critic, projected_q, optimizers, records, *, device,
                       a2d_weight, entropy_weight, public_continuation=None):
-    inputs, legal, privilege, disclosed, actions, _, _, _, old, expert_mask, future, rows, times = pack(records, device)
+    inputs, legal, privilege, disclosed, actions, _, _, _, old, expert_mask, future, rows, times, oracle_mask = pack(records, device)
     opt_public, opt_teacher, opt_v, opt_public_q = optimizers
     advantage_critic = critic(*inputs, privilege)[1][rows, times]
     clip_step(F.smooth_l1_loss(advantage_critic, future), opt_v, critic)
@@ -356,9 +479,10 @@ def fit_teacher_batch(projected, expert, critic, projected_q, optimizers, record
     distill = kl_divergence(teach.detach(), public)
     batch = torch.arange(len(rows), device=device)
 
-    # The PPO surrogate is deliberately restricted to fresh expert decisions.
-    # Selecting before exponentiation avoids 0 * inf from masked public rows.
-    active = expert_mask.bool()
+    # PPO on self-generated expert steps + supervised imitation on early
+    # privileged-explorer warm-start steps (strictly legal public actions).
+    guided = expert_mask.bool() & oracle_mask.bool()
+    active = expert_mask.bool() & ~guided
     if active.any():
         expert_distribution = torch.distributions.Categorical(logits=teach[active])
         ratio = torch.exp(expert_distribution.log_prob(actions[active]) - old[active])
@@ -369,6 +493,9 @@ def fit_teacher_batch(projected, expert, critic, projected_q, optimizers, record
     else:
         actor_loss = teach.sum() * 0.
         teacher_entropy = teach.sum() * 0.
+    if guided.any():
+        guide_nll = F.cross_entropy(teach[guided], actions[guided])
+        actor_loss = actor_loss + 1.25 * guide_nll
 
     # Public continuation Q/V is trained only on executed public actions.  The
     # V head is action-independent and has no privileged input.
@@ -380,7 +507,7 @@ def fit_teacher_batch(projected, expert, critic, projected_q, optimizers, record
     public_behavior_ratio = teach.sum() * 0.
     if public_continuation:
         public_batch = pack(public_continuation, device)
-        p_inputs, p_legal, p_privilege, p_disclosed, p_actions, _, _, _, p_old, _, p_future, p_rows, p_times = public_batch
+        p_inputs, p_legal, p_privilege, p_disclosed, p_actions, _, _, _, p_old, _, p_future, p_rows, p_times, _ = public_batch
         p_q_all, p_v_all = projected_q(*p_inputs)
         p_q = p_q_all[p_rows, p_times]
         p_v = p_v_all[p_rows, p_times]
@@ -414,8 +541,10 @@ def fit_teacher_batch(projected, expert, critic, projected_q, optimizers, record
     teacher_loss = actor_loss + a2d_weight * (teach_kl.mean() + a2d_loss) - entropy_weight * teacher_entropy
     clip_step(teacher_loss, opt_teacher, expert)
     log_public = public.log_softmax(-1)
-    actor_public = ~active
+    actor_public = ~expert_mask.bool()
     projected_loss = distill.mean()
+    if guided.any():
+        projected_loss = projected_loss + .40 * F.cross_entropy(public[guided], actions[guided])
     if actor_public.any():
         projected_loss -= (advantage[actor_public] * log_public[batch[actor_public], actions[actor_public]]).mean() * .25
     clip_step(projected_loss, opt_public, projected)
@@ -430,6 +559,20 @@ def fit_teacher_batch(projected, expert, critic, projected_q, optimizers, record
                 public_behavior_ratio=float(public_behavior_ratio.mean().detach()))
 
 
+def distill_projected_batch(projected, expert, opt_public, records, *, device):
+    """Pure public-projection distillation step: align projected to frozen expert."""
+    inputs, legal, privilege, _, _, _, _, _, _, _, _, rows, times, _ = pack(records, device)
+    with torch.no_grad():
+        all_disclosed = torch.ones((legal.shape[0], legal.shape[1]), dtype=torch.bool, device=device)
+        teach, _ = expert(*inputs, privilege, all_disclosed)
+        teach = masked_logits(teach[rows, times], legal[rows, times])
+    public, _ = projected(*inputs)
+    public = masked_logits(public[rows, times], legal[rows, times])
+    loss = kl_divergence(teach, public).mean()
+    clip_step(loss, opt_public, projected)
+    return float(loss.detach())
+
+
 def polyak(target, network, amount=.008):
     with torch.no_grad():
         for slow, current in zip(target.parameters(), network.parameters()):
@@ -438,7 +581,7 @@ def polyak(target, network, amount=.008):
 
 def aawr_batch(actor, critics, targets, opt_actor, opt_critics, records, *, device, beta=.35,
                max_weight=20., warm=False, expectile=DEFAULT_EXPECTILE):
-    inputs, legal, privilege, _, action, reward, gamma, terminal, _, _, future, rows, times = pack(records, device)
+    inputs, legal, privilege, _, action, reward, gamma, terminal, _, _, future, rows, times, _ = pack(records, device)
     next_t = torch.minimum(times + 1, torch.full_like(times, legal.shape[1] - 1))
     regressions = []
 

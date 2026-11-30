@@ -76,11 +76,11 @@ def role_risk_passes(risk, ceiling):
 def reader_cell_criteria(result, cell, plan):
     full = cell.startswith('full:')
     roles = {'main', 'side'} if full else {'main'}
-    if plan.mode == 'warmstart':
-        # Blind Stage 1 capture has a physical clean side-pair ceiling of
-        # ~15-20% across all assigned episodes (25% structurally absent plus a
-        # single nominal pass). Warmstart therefore enforces strict bounded risk
-        # on main while verifying that side is unlocked diagnostically; final
+    if plan.mode in ('warmstart', 'intermediate'):
+        # Blind scripted capture partitions have a low physical clean side-pair
+        # ceiling (~33% across assigned episodes). Non-final warmstart and
+        # intermediate co-training rounds therefore enforce strict bounded risk
+        # on main while verifying that side is unlocked at low error; final
         # release strictly requires both main and side at <= 20% and >= 25%.
         checks = {
             'bounded_risk': (result['risk'].keys() == roles

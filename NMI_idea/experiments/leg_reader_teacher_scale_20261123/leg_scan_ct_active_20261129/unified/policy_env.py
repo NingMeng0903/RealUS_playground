@@ -30,14 +30,14 @@ GRADED_FORCE = (.18, .56, .94)
 FRAME_OFFSETS = (0., .25, .50)
 PACKET_END = .60
 TRUE_ROLE_COUNT = 5
-PRIV_DIM = 28
+PRIV_DIM = 36
 ROLE_TARGET, ROLE_SIDE, ROLE_RIVAL, ROLE_DUSTBIN, ROLE_MERGE = range(TRUE_ROLE_COUNT)
 
 
 @dataclass(frozen=True)
 class Budget:
-    seconds: float = 32.
-    distance_mm: float = 1120.
+    seconds: float = 90.
+    distance_mm: float = 3200.
 
     def __post_init__(self):
         if not np.isfinite([self.seconds, self.distance_mm]).all() or min(self.seconds, self.distance_mm) <= 0:
@@ -72,10 +72,10 @@ ACTIONS = (
     Action("window_plus_14", "current", azimuth_deg=9., tilt_deg=6.),
     Action("window_minus_30", "current", azimuth_deg=-18., tilt_deg=-12.),
     Action("window_plus_30", "current", azimuth_deg=18., tilt_deg=12.),
-    Action("trace_proximal_5", "current", height_mm=5.),
-    Action("trace_distal_5", "current", height_mm=-5.),
-    Action("trace_proximal_12", "current", height_mm=12.),
-    Action("trace_distal_12", "current", height_mm=-12.),
+    Action("trace_proximal_5", "current", height_mm=6.),
+    Action("trace_distal_5", "current", height_mm=-6.),
+    Action("trace_proximal_12", "current", height_mm=18.),
+    Action("trace_distal_12", "current", height_mm=-18.),
     Action("tilt_minus", "current", tilt_deg=-8.),
     Action("tilt_plus", "current", tilt_deg=8.),
     Action("revisit", "previous"),
@@ -397,7 +397,7 @@ class SurfaceEpisode:
             destination = tuple(float(v) for v in target_material)
         else:
             destination = (h + command.height_mm, theta + command.azimuth_deg, tilt + command.tilt_deg)
-        if (abs(destination[0] - self.heights[site]) > 21.
+        if (abs(destination[0] - self.heights[site]) > 40.
                 or abs(destination[1] - self.azimuths[site]) > 66. or abs(destination[2]) > 32.):
             return None
         stop = self._contact(destination)
@@ -595,6 +595,7 @@ class SurfaceEpisode:
         shadow = np.any(self.private["main_bone_shadow"] & acquired[..., None], axis=(1, 2))
         at = self.location
         center = self.public["site_center"][at]
+        axis = self.public["site_axis"][at]
         direction = np.nan_to_num((self.junction - center) / 100.)
         label_error = np.zeros(SITES, np.float32)
         decoded = self.reader.decision(self.prediction())
@@ -604,8 +605,42 @@ class SurfaceEpisode:
             if 0 <= item < PACKETS * FRAMES * K:
                 index = site, *np.unravel_index(item, (PACKETS, FRAMES, K))
                 label_error[site] = float(self.private["truth"][index] != self.target)
+        # Training-only station-local geometric direction from current probe to
+        # the target vessel and side junction (never exposed to public Actor).
+        h_cur, az_cur, _ = self.material
+        main_dh, main_sin, main_cos = 0., 0., 1.
+        vessel_edges = self.sweeper.geometry.edges[self.sweeper.geometry.continuation == self.target]
+        if len(vessel_edges):
+            pts = self.sweeper.vessel[np.unique(vessel_edges)]
+            nearest = pts[np.argmin(np.abs(pts[:, 1] - h_cur))]
+            route_c, basis, _, _ = self.sweeper.route_at(h_cur)
+            rel = nearest - route_c
+            x_r = float(np.dot(rel, basis[:, 0]))
+            z_r = float(np.dot(rel, basis[:, 2]))
+            target_az = float(np.rad2deg(np.arctan2(z_r, x_r)))
+            daz = np.deg2rad((target_az - az_cur + 180.) % 360. - 180.)
+            main_dh = float(np.clip((nearest[1] - h_cur) / 40., -1., 1.))
+            main_sin, main_cos = float(np.sin(daz)), float(np.cos(daz))
+        junc_dh, junc_sin, junc_cos = 0., 0., 1.
+        if self.side_present and np.isfinite(self.junction).all():
+            j_rel = self.junction - center
+            junc_dh = float(np.clip(np.dot(j_rel, axis) / 40., -1., 1.))
+            route_c, basis, _, _ = self.sweeper.route_at(h_cur)
+            jr = self.junction - route_c
+            j_az = float(np.rad2deg(np.arctan2(float(np.dot(jr, basis[:, 2])), float(np.dot(jr, basis[:, 0])))))
+            jdaz = np.deg2rad((j_az - az_cur + 180.) % 360. - 180.)
+            junc_sin, junc_cos = float(np.sin(jdaz)), float(np.cos(jdaz))
+        has_clean_main_here = float(captures[at].any())
+        has_clean_side_here = 0.
+        if self.case.task == "full" and self.side_present:
+            qs = self.query_site
+            scand = (self.private["side_target"][qs] & self.private["near_query_junction"][qs]
+                     & (self.private["error_mm"][qs] < 6.) & self.public["valid"][qs])
+            has_clean_side_here = float(((scand.any(-1).sum(-1) >= 2) & acquired[qs]).any())
         vector = np.r_[captures.any(-1), shadow, label_error, direction, self.side_present,
-                       self.removed != -99, self.patch is not None, self.sweeper.beta[:3], self.offer_cue]
+                       self.removed != -99, self.patch is not None, self.sweeper.beta[:3], self.offer_cue,
+                       main_dh, main_sin, main_cos, has_clean_main_here, has_clean_side_here,
+                       junc_dh, junc_sin, junc_cos]
         return vector.astype(np.float32)
 
     def potential(self):
@@ -717,12 +752,29 @@ class SurfaceEpisode:
                          and self.private["near_query_junction"][key].all())
         return delivered, not delivered, "delivery"
 
-    def step(self, action, *, rho=.025, potential_weight=.35, synchronized_gate=None):
+    def step(self, action, *, rho=.025, potential_weight=.55, synchronized_gate=None):
         state = self.observe()
         if self.done or not isinstance(action, (int, np.integer)) or not 0 <= action < len(ACTIONS) or not state.legal[action]:
             raise ValueError("An active episode requires an authorized surface action")
         previous_time, previous_distance = self.elapsed, self.distance
+        previous_site = self.location
+        previous_material = self.material
+        previous_actions_here = sum(
+            1 for entry in self.physical_log
+            if entry["station"] == previous_site and entry["action"] == ACTIONS[action].name
+            and tuple(entry["material"]) == tuple(previous_material)
+        ) if previous_material is not None else 0
+        same_action_here = sum(
+            1 for entry in self.physical_log
+            if entry["station"] == previous_site and entry["action"] == ACTIONS[action].name
+        )
         previous = self.deliveries()
+        prev_side_phys = 0.
+        if self.case.task == "full" and self.side_enabled and self.side_present:
+            qs = self.query_site
+            sc0 = (self.private["side_target"][qs] & self.private["near_query_junction"][qs]
+                   & (self.private["error_mm"][qs] < 6.) & self.public["valid"][qs])
+            prev_side_phys = float(((sc0.any(-1).sum(-1) >= 2) & (self.order[qs] > 0)).any())
         phi0 = self.potential()
         if action == STOP:
             self.done = True
@@ -732,15 +784,47 @@ class SurfaceEpisode:
                 self.done = True
         seconds, distance = self.elapsed - previous_time, self.distance - previous_distance
         current = self.deliveries()
+        curr_side_phys = 0.
+        if self.case.task == "full" and self.side_enabled and self.side_present:
+            qs = self.query_site
+            sc1 = (self.private["side_target"][qs] & self.private["near_query_junction"][qs]
+                   & (self.private["error_mm"][qs] < 6.) & self.public["valid"][qs])
+            curr_side_phys = float(((sc1.any(-1).sum(-1) >= 2) & (self.order[qs] > 0)).any())
         quality = "prefix_mm" if self.case.task == "cued" else "contiguous_sites"
         progress = (current[quality] - previous[quality]) / (STEP_MM if self.case.task == "cued" else 1.)
-        raw = .30 * progress - .020 * seconds - .0010 * distance
+        later_progress = ((current["later_mm"] - previous["later_mm"]) / STEP_MM) if self.case.task == "cued" else 0.
+        site_progress = float(current["strict"].sum() - previous["strict"].sum())
+        side_progress = float(current["side_correct"]) - float(previous["side_correct"])
+        phys_main_progress = float(current["available"].sum() - previous["available"].sum())
+        phys_side_progress = curr_side_phys - prev_side_phys
+        if self.case.task == "cued":
+            redundant_spam = .25 if (ACTIONS[action].site_mode == "current" and same_action_here >= 1) else 0.
+            # On 6.5 mm cued corridors, ±12° tilts (window_±30) and ±18 mm traces
+            # shift the beam intersection >6.5 mm axially and break contiguous prefix.
+            if action in (6, 7, 10, 11):
+                redundant_spam += .22
+        else:
+            redundant_spam = (.10 if (action in (REPEAT, COMPRESS) and previous_actions_here >= 1)
+                              else (.10 if (ACTIONS[action].site_mode == "current" and same_action_here >= 2) else 0.))
+        # Focus primarily on task success: ordered contiguous prefix on cued
+        # corridors (so large tilts never break 0 < gap <= 12 mm ordering) and
+        # 6-station main + side delivery on full-leg scans.
+        if self.case.task == "cued":
+            raw = (.90 * progress + .25 * later_progress + .20 * site_progress
+                   + .12 * phys_main_progress - .002 * seconds - .00005 * distance - redundant_spam)
+        else:
+            raw = (.35 * progress + .45 * site_progress + .75 * side_progress
+                   + .18 * phys_main_progress + .40 * phys_side_progress
+                   - .002 * seconds - .00005 * distance - redundant_spam)
         if self.done:
-            raw += .22 * current["strict"].sum()
-            raw += .50 * current["side_correct"] - .55 * current["side_wrong"]
-            raw -= .55 * current["wrong"].sum() + .35 * current["wrong_named"].sum()
+            if self.case.task == "cued":
+                raw += .30 * current["strict"].sum() + 1.80 * (current["prefix_mm"] / 32.5)
+            else:
+                raw += .50 * current["strict"].sum()
+            raw += 1.20 * current["side_correct"] - .70 * current["side_wrong"]
+            raw -= .60 * current["wrong"].sum() + .35 * current["wrong_named"].sum()
             if self.case.task == "full" and self.side_enabled:
-                raw += .75 * bool(current["strict"].all() and current["side_correct"])
+                raw += 1.50 * bool(current["strict"].all() and current["side_correct"])
         gamma, shaping = semi_markov_potential(rho, seconds, phi0, self.potential(),
                                                 terminal=self.done, weight=potential_weight)
         return Reward(float(raw), float(shaping), gamma, seconds, distance)

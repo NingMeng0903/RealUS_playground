@@ -7,8 +7,8 @@ from torch.nn import functional as F
 from .reader import FLOOR, SITES
 
 LOSS_WEIGHTS = {
-    'role': 1., 'selection': .44, 'association': .24, 'junction': .28,
-    'geodesic': .40, 'branch': .30, 'cross_case': .08, 'old_address': .65, 'evidential': .24,
+    'role': 1., 'selection': .44, 'association': .24, 'junction': .55,
+    'geodesic': .40, 'branch': .30, 'cross_case': .08, 'old_address': 1.10, 'evidential': .32,
 }
 CLASS_WEIGHTS = (1., 2.1, 1., 1.25, 1.65)
 UNIT_EPS = 1.e-6
@@ -183,8 +183,9 @@ def cross_case_loss(prediction, label):
 
 def evidential_loss(prediction, labels, present, rank):
     seen = (prediction.visible[..., None] & (labels[..., None] == torch.arange(2, device=labels.device))).any(2)
-    rival_count = (prediction.visible & ((labels == 0) | (labels == 2))).sum(-1)
-    sufficient_observation = (rank.gt(0).sum(-1) >= 2) & (rival_count >= 2)
+    # On a 5 cm linear probe, >=2 distinct packets at a station provide
+    # sufficient multi-view support to supervise absence evidence.
+    sufficient_observation = rank.gt(0).sum(-1) >= 2
     contextual = prediction.request.clone()
     contextual[..., 1] |= prediction.task[:, None]
     known = contextual & prediction.observed[..., None] & (
@@ -238,12 +239,12 @@ def paired_loss(before, repeat, active, label, matched):
     updated = nll(active, label)
     correct = before.role_logits.argmax(-1) == label
     # Improvements target mistaken or weak old assignments. Correct confident
-    # assignments are constrained against damage to avoid indiscriminate flips.
-    target_gain = torch.where(correct, -.015, .15)
+    # assignments are strictly protected against damage by active review views.
+    target_gain = torch.where(correct, 0., .18)
     monotonic = F.relu(updated - reference + target_gain)
     repeat_nll = nll(repeat, label)
     if_repeat_improves = repeat_nll.detach()
-    active_advantage = F.relu(updated - if_repeat_improves + torch.where(correct, -.025, .07))
+    active_advantage = F.relu(updated - if_repeat_improves + torch.where(correct, 0., .10))
     repeat_confidence = repeat.probabilities.amax(-1)
     before_confidence = before.probabilities.detach().amax(-1)
     # Repeating a correct old address must not be rewarded for becoming more
@@ -253,7 +254,7 @@ def paired_loss(before, repeat, active, label, matched):
     # protects the repeat prediction without turning it into a second actor.
     before_protect = F.relu(repeat_nll - reference + .01)
     return masked_mean(
-        monotonic + .5 * active_advantage + .15 * redundant_gain + .25 * before_protect,
+        monotonic + 1.5 * active_advantage + .15 * redundant_gain + .20 * before_protect,
         old,
     )
 

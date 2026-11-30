@@ -153,12 +153,27 @@ def advance_common(episode, rng, *, diversify):
         if can_review and (eligible_site or episode.location == scheduled):
             return
         # This choice can use the motion menu and a seeded schedule only.
-        if diversify and episode.location < env.SITES - 1 and rng.random() < .43:
-            for name in rng.permutation(REVIEW_NAMES):
-                action = ACTIONS_BY_NAME[str(name)]
-                if episode.plans()[action] is not None:
-                    episode._execute(action)
+        if diversify and episode.location < env.SITES - 1:
+            is_query = (episode.case.task == "full" and episode.location == episode.query_site)
+            sparse_view = ambiguous_view(episode)
+            # Perform public exploratory sweeps at the queried bifurcation site
+            # and ambiguous/sparse stations so Stage 1 training observes rich
+            # multi-window and ±18 mm trace evidence (including clean side pairs
+            # and multi-view absence proof), using zero private truth.
+            n_extra = 2 if is_query else (1 if (sparse_view or rng.random() < .45) else 0)
+            pool = (
+                ("trace_proximal_12", "trace_distal_12", "window_plus_14", "window_minus_14",
+                 "window_plus_30", "window_minus_30")
+                if is_query else REVIEW_NAMES
+            )
+            for _ in range(n_extra):
+                if np.count_nonzero(episode.order[episode.location]) >= env.PACKETS - 1:
                     break
+                for name in rng.permutation(pool):
+                    action = ACTIONS_BY_NAME[str(name)]
+                    if episode.plans()[action] is not None:
+                        episode._execute(action)
+                        break
         if episode.plans()[env.ADVANCE] is None:
             break
         episode._execute(env.ADVANCE)

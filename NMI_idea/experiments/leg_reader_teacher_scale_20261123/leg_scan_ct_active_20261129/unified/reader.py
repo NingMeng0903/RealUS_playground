@@ -236,9 +236,9 @@ class UnifiedReader(nn.Module):
     """Bidirectional, factorized multi-hypothesis inference on acquired echoes."""
 
     def __init__(self, width=48, hypothesis_count=8, message_steps=SITES - 1, materials=True,
-                 dropout=.08, model_version='v2', geometry_version=None, spectrum=True):
+                 dropout=.12, model_version='v2', geometry_version=None, spectrum=True, graph_layers=2):
         super().__init__()
-        if width < 16 or hypothesis_count < 2 or message_steps < 1:
+        if width < 16 or hypothesis_count < 2 or message_steps < 1 or graph_layers not in (1, 2):
             raise ValueError('Reader needs nontrivial width, multiple hypotheses and evidence updates')
         if model_version not in ('v1', 'v2'):
             raise ValueError(f'Unsupported reader model version: {model_version}')
@@ -256,7 +256,7 @@ class UnifiedReader(nn.Module):
         self.config = dict(width=width, hypothesis_count=hypothesis_count,
                            message_steps=message_steps, materials=materials, dropout=dropout,
                            model_version=model_version, geometry_version=geometry_version,
-                           spectrum=bool(spectrum))
+                           spectrum=bool(spectrum), graph_layers=int(graph_layers))
         node_width = LEGACY_NODE_WIDTH if model_version == 'v1' else NODE_WIDTH
         self.node = nn.Sequential(nn.Linear(node_width, width), nn.LayerNorm(width), nn.GELU(),
                                   nn.Linear(width, width))
@@ -264,6 +264,7 @@ class UnifiedReader(nn.Module):
             self.material_edge = nn.Linear(LEGACY_IPE_WIDTH, 1, bias=False)
             self.material_message = None
             self.material_gate = None
+            self.graph2 = None
         else:
             self.material_edge = nn.Sequential(
                 nn.Linear(IPE_WIDTH, 16), nn.GELU(), nn.Linear(16, 1),
@@ -272,6 +273,9 @@ class UnifiedReader(nn.Module):
                 nn.Linear(IPE_WIDTH, width, bias=False), nn.LayerNorm(width),
             )
             self.material_gate = nn.Parameter(torch.full((width,), .15))
+            self.graph2 = (nn.Sequential(
+                nn.Linear(2 * width + SPECTRAL_WIDTH, width), nn.LayerNorm(width), nn.GELU(),
+            ) if graph_layers == 2 else None)
         self.graph = nn.Sequential(nn.Linear(2 * width + SPECTRAL_WIDTH, width), nn.LayerNorm(width), nn.GELU())
         self.graph_output = nn.Linear(width, width)
         self.link = nn.Linear(width, width // 2, bias=False)
@@ -520,7 +524,10 @@ class UnifiedReader(nn.Module):
             pooled_ipe = torch.einsum('bij,bijk->bik', edge_probability * pair_conf, ipe)
             gated = self.material_gate.tanh() * self.material_message(pooled_ipe).reshape_as(hidden)
             message = message + gated
-        graph = self.graph(torch.cat((hidden, message, spectrum), -1))
+        graph = self.graph(torch.cat((hidden, message, spectrum), -1)) * x['keep'][..., None]
+        if self.graph2 is not None:
+            message2 = (edge_probability @ graph.reshape(b, n, h)).reshape_as(hidden)
+            graph = (graph + self.graph2(torch.cat((graph, message2, spectrum), -1))) * x['keep'][..., None]
         embedded = F.dropout(graph, p=self.config['dropout'], training=self.training and not stable)
         embedding = self.graph_output(embedded) * x['keep'][..., None]
         role = self.identity(embedding)
@@ -697,6 +704,8 @@ def reader_config_from_weights(weights):
         )
         config['model_version'] = 'v1' if legacy else 'v2'
     config.setdefault('geometry_version', config['model_version'])
+    if 'graph_layers' not in config:
+        config['graph_layers'] = 2 if 'graph2.0.weight' in weights.get('state_dict', {}) else 1
     return config
 
 

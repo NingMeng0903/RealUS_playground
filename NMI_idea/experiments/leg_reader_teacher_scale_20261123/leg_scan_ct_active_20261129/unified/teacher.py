@@ -14,7 +14,7 @@ from .policy_analysis import (Direct, FixedReview, digest, evaluate, export_prob
                               require_teacher_gate, save_mpc, teacher_route_evidence, write_json)
 from .policy_env import ACTIONS, REPEAT, Budget, SurfaceSource, JUNCTION_FILE, action_contract, as_numpy
 from .policy_learning import (Actor, Critic, ExpertPolicy, NeuralPolicy, PublicCritic, Replay, Teacher, checkpoint,
-                              fit_teacher_batch, load_models, run_episode)
+                              distill_projected_batch, fit_teacher_batch, load_models, run_episode)
 from .reader import load_frozen_reader
 
 
@@ -128,6 +128,7 @@ def fit(args, *, stage):
         raise PermissionError("teacher fit is reserved for co-training round 1")
     if stage == 3 and round_id < 2 and not args.final:
         raise PermissionError("teacher refine starts at co-training round 2")
+    feedback = None
     if stage == 3:
         old_reader = load_frozen_reader(args.previous_reader, device=args.device, require_gate=True)
         previous_reader_round = reader_round(old_reader)
@@ -203,11 +204,17 @@ def fit(args, *, stage):
     save_mpc(mpc_path, mpc, reader, budget)
     value = Critic(*projected.dimensions).to(args.device)
     public_q = PublicCritic(*projected.dimensions).to(args.device)
-    optimizers = (torch.optim.AdamW(projected.parameters(), lr=.0004),
+    optimizers = (torch.optim.AdamW(projected.parameters(), lr=.0006 if stage == 3 else .0004),
                   torch.optim.AdamW(teacher.parameters(), lr=.0004),
                   torch.optim.AdamW(value.parameters(), lr=.0008),
                   torch.optim.AdamW(public_q.parameters(), lr=.0005))
+    schedulers = tuple(
+        torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(args.iterations, 1), eta_min=opt.defaults["lr"] * .15)
+        for opt in optimizers[:2]
+    )
     actor, expert = NeuralPolicy(projected), ExpertPolicy(teacher)
+    best_dev_key = None
+    best_dev_weights = None
     # Retain only executed public steps strictly after the privileged
     # intervention.  This prevents hidden teacher actions from contaminating
     # public Q/V returns while bounding replay growth independently of fresh
@@ -230,18 +237,24 @@ def fit(args, *, stage):
             break
         progress = iteration / max(args.iterations - 1, 1)
         dropout = min(.6, (.25 if stage == 3 else 0.) + .60 * progress)
-        cue_probability = 1. - .7 * progress
-        kl_weight = (.25 if stage == 3 else .04) + (.25 if stage == 3 else .16) * progress
+        cue_probability = 1. - .6 * progress
+        # Start with lower A2D KL while the privileged teacher bootstraps to
+        # high active-exploration accuracy, then ramp KL & public roll-in so
+        # the public proxy inherits deployable belief-space exploration.
+        kl_weight = (.14 if stage == 3 else .02) + (.22 if stage == 3 else .20) * progress
+        oracle_prob = max(0., (.35 if stage == 3 else .55) * (1. - progress / .60))
         count = len(train)
         start, stop = iteration * count // args.iterations, (iteration + 1) * count // args.iterations
         if start == stop:
             raise ValueError("At least one independent training episode is needed per teacher iteration")
         batch = []
         for case in train[start:stop]:
-            public_mix = bool(stage == 3 or rng.random() < .5) and rng.random() < .65
+            guide = bool(rng.random() < oracle_prob)
+            public_mix = (not guide) and bool(stage == 3 or progress > .25 or rng.random() < .5) and rng.random() < .65
             env = source.start(case, reader, budget, cue=rng.random() < cue_probability)
             trial = run_episode(env, actor, rng, source="teacher_online", expert=expert,
-                                a2d_public_rollin=public_mix, privileged_dropout=dropout)
+                                a2d_public_rollin=public_mix, privileged_dropout=dropout,
+                                oracle_guide=guide)
             batch.append(trial)
             if public_mix:
                 public_continuation_replay.append(trial)
@@ -263,16 +276,69 @@ def fit(args, *, stage):
                            if public_continuation_replay.transition_count else None)
             metrics.append(fit_teacher_batch(
                 projected, teacher, value, public_q, optimizers, draw, device=args.device,
-                a2d_weight=kl_weight, entropy_weight=.015 - .013 * progress, public_continuation=public_draw))
+                a2d_weight=kl_weight, entropy_weight=.020 - .012 * progress, public_continuation=public_draw))
+        if stage == 3 and samples:
+            for _ in range(4):
+                draw = [samples[i] for i in rng.integers(len(samples), size=args.batch_size)]
+                distill_projected_batch(projected, teacher, optimizers[0], draw, device=args.device)
+                if public_continuation_replay.transition_count:
+                    p_draw = public_continuation_replay.sample(rng, args.batch_size)
+                    distill_projected_batch(projected, teacher, optimizers[0], p_draw, device=args.device)
+        for scheduler in schedulers:
+            scheduler.step()
         if metrics:
             log.update({key: float(np.mean([m[key] for m in metrics])) for key in metrics[0]})
         if (iteration + 1) % args.eval_every == 0 or iteration + 1 == args.iterations:
             evaluation = evaluate(source, reader, dev, dev_panel, budget, seed=evaluation_seed)
             log["evaluation"] = {key: evaluation[key] for key in ("summaries", "comparisons")}
+            if progress >= (.65 if stage == 3 else .25):
+                g_dev = gate(evaluation, "teacher", mode=args.gate_mode)
+                t_rows = [r for r in evaluation["summaries"] if r["policy"] == "teacher"]
+                cued_prefs = [r["mean"]["prefix_mm"] / 32.5 for r in t_rows if r["task"] == "cued"]
+                cued_pref = float(.5 * np.mean(cued_prefs) + .5 * np.min(cued_prefs)) if cued_prefs else 0.
+                full_sites = float(np.mean([r["mean"]["correct_sites"] / 6. for r in t_rows if r["task"] == "full"])) if any(r["task"] == "full" for r in t_rows) else 0.
+                all6 = float(np.mean([r["mean"]["all_stations"] for r in t_rows]))
+                risk = float(np.mean([r["risk"] for r in t_rows if r.get("risk") is not None]) if t_rows else 0.)
+                dev_score = 1.5 * cued_pref + full_sites + .5 * all6 - .5 * risk
+                dev_key = (int(g_dev["passed"]), dev_score)
+                if best_dev_key is None or dev_key > best_dev_key:
+                    best_dev_key = dev_key
+                    best_dev_weights = (
+                        {k: v.detach().cpu().clone() for k, v in projected.state_dict().items()},
+                        {k: v.detach().cpu().clone() for k, v in teacher.state_dict().items()},
+                    )
         curve.append(log)
         write_json(args.out / "learning_curves.json", curve)
     if not any(log["transitions"] for log in curve):
         raise ValueError("No physical teacher trajectories were executable")
+    if best_dev_weights is not None:
+        projected.load_state_dict({k: v.to(args.device) for k, v in best_dev_weights[0].items()})
+        teacher.load_state_dict({k: v.to(args.device) for k, v in best_dev_weights[1].items()})
+    if stage == 3 and public_continuation_replay.transition_count:
+        # Final pure public-projection polish on public continuation states and
+        # FixedReview fit-parent trajectories (zero tune leakage) without altering expert.
+        class _FixedWrap:
+            def __init__(self):
+                self._p = FixedReview()
+            def output(self, history):
+                probs = np.zeros(len(ACTIONS), dtype=np.float32)
+                probs[self._p.choose(history)] = 1.
+                return probs, None
+
+        fixed_fit = []
+        fixed_policy = _FixedWrap()
+        for case in fit_probes:
+            for cue in (False, True):
+                env = source.start(case, reader, budget, cue=cue)
+                fixed_fit.append(run_episode(env, fixed_policy, rng, source="fixed_fit_polish", stochastic=False))
+        fixed_samples = transitions(fixed_fit)
+        polish_opt = torch.optim.AdamW(projected.parameters(), lr=.0003)
+        for _ in range(30):
+            p_draw = public_continuation_replay.sample(rng, args.batch_size)
+            distill_projected_batch(projected, teacher, polish_opt, p_draw, device=args.device)
+            if fixed_samples:
+                f_draw = [fixed_samples[i] for i in rng.integers(len(fixed_samples), size=min(args.batch_size, len(fixed_samples)))]
+                distill_projected_batch(projected, teacher, polish_opt, f_draw, device=args.device)
     teacher_path = args.out / "teacher.pt"
     lineage = list(reader.manifest.get("round_lineage", []))
     lineage.append({
@@ -294,7 +360,7 @@ def fit(args, *, stage):
     checkpoint(teacher_path, projected, reader, budget, expert=teacher, **metadata)
     evaluation = evaluate(source, reader, dev, dev_panel, budget, seed=evaluation_seed)
     write_json(args.out / "evaluation.json", evaluation)
-    result = gate(evaluation, "teacher")
+    result = gate(evaluation, "teacher", mode=args.gate_mode)
     if stage == 3:
         previous_actor, previous_teacher, _ = load_models(args.previous / "teacher.pt", old_reader, budget, args.device)
         strata = projection_audit(source, probes, budget, (old_reader, NeuralPolicy(previous_actor), ExpertPolicy(previous_teacher)),
@@ -337,17 +403,20 @@ def projection_audit(source, cases, budget, previous, refined):
     for case in cases:
         for cue in (False, True):
             episode = source.start(case, refined[0], budget, cue=cue)
-            prior, after, state_history, old_history = [], [], [], []
+            prior, after, state_history, old_history, priv_history, old_priv = [], [], [], [], [], []
             while not episode.done:
                 state = episode.observe()
                 state_history.append(state)
+                priv_history.append(episode.privilege())
                 archived = episode.fork()
                 archived.reader = previous[0]
                 archived.clear_read()
                 old_history.append(archived.observe())
-                for branch, history, policy, values in (
-                        (archived, old_history, previous, prior), (episode, state_history, refined, after)):
-                    p, _ = policy[2].output(history, branch.privilege(), disclosed=True)
+                old_priv.append(archived.privilege())
+                for branch, history, privs, policy, values in (
+                        (archived, old_history, old_priv, previous, prior),
+                        (episode, state_history, priv_history, refined, after)):
+                    p, _ = policy[2].output(history, privs, disclosed=True)
                     q, _ = policy[1].output(history)
                     used = p > 0.
                     values.append(float(np.sum(p[used] * (np.log(p[used]) - np.log(np.maximum(q[used], 1.e-12))))))
@@ -444,12 +513,13 @@ def collect(args):
         for i, case in enumerate(case for case in cases if case.task == task):
             env = source.start(case, reader, budget, cue=i % 2 == 0)
             graph = env.sweeper.geometry
-            history = []
+            history, priv_history = [], []
             found_pair = False
             while not env.done:
                 state = env.observe()
                 history.append(state)
-                p, _ = expert.output(history, env.privilege(), disclosed=bool(rng.random() > .55))
+                priv_history.append(env.privilege())
+                p, _ = expert.output(history, priv_history, disclosed=bool(rng.random() > .55))
                 if rng.random() < .35:
                     p, _ = actor.output(history)
                 # Sample the teacher's executed action. Keep a same-station
@@ -589,15 +659,15 @@ def main():
             parser.add_argument("--previous", type=Path, required=True)
             parser.add_argument("--previous-reader", type=Path, required=True)
             parser.add_argument("--feedback", type=Path, required=True)
-        parser.add_argument("--iterations", type=int, default=24)
-        parser.add_argument("--cases-per-parent", type=int, default=16)
+        parser.add_argument("--iterations", type=int, default=48)
+        parser.add_argument("--cases-per-parent", type=int, default=24)
         parser.add_argument("--mpc-cases-per-parent", type=int, default=8)
         parser.add_argument("--mpc-epochs", type=int, default=30)
         parser.add_argument("--tune-per-parent", type=int, default=4)
-        parser.add_argument("--eval-every", type=int, default=6)
-        parser.add_argument("--updates", type=int, default=12)
-        parser.add_argument("--batch-size", type=int, default=48)
-        parser.add_argument("--public-continuation-capacity", type=int, default=750)
+        parser.add_argument("--eval-every", type=int, default=8)
+        parser.add_argument("--updates", type=int, default=20)
+        parser.add_argument("--batch-size", type=int, default=64)
+        parser.add_argument("--public-continuation-capacity", type=int, default=1500)
     feedback = commands.add_parser("collect")
     common(feedback, rounds=True)
     feedback.add_argument("--previous", type=Path, required=True)
