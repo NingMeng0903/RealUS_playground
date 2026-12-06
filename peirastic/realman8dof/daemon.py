@@ -153,12 +153,15 @@ def idle_after_command(
     dof: int | None = None,
     pad_source: bool = False,
     completed_label: str | None = None,
+    completed_task_policy: str | None = None,
     **legacy,
 ) -> ModeRequest:
     """Idle after a finite move.
 
-    The task policy is derived from the persistent session DOF.  A zero
-    velocity command never ends a continuous SERVO task by itself.  The
+    A payload-ID PTP retains its joint hold until the next request. Its
+    calibrated poses can be on a different wrist branch from scan tracking.
+    Other idle policies follow the persistent session DOF. A zero velocity
+    command never ends a continuous SERVO task by itself. The
     acquisition supervisor marks its finite commands with an ``icra_`` label;
     those commands enter a pose hold so a live gamepad cannot resume motion
     during recorder startup. The hold keeps the track nullspace so a rail
@@ -168,7 +171,8 @@ def idle_after_command(
     if dof is None:
         raise TypeError("idle_after_command requires dof=7 or 8")
     value = validate_dof(dof)
-    if str(completed_label or "").strip().lower().startswith("icra_"):
+    payload_wait = completed_task_policy == "payload_id"
+    if not payload_wait and str(completed_label or "").strip().lower().startswith("icra_"):
         return ModeRequest(
             Mode.TRACK_CARTESIAN,
             {
@@ -177,12 +181,12 @@ def idle_after_command(
                 "label": "icra_wait",
             },
         )
-    if value == 7:
+    if payload_wait or value == 7:
         return ModeRequest(
             Mode.SERVO_TWIST,
             {
                 "task_policy": "payload_id",
-                "label": "dof7_idle",
+                "label": "payload_id_wait" if payload_wait else "dof7_idle",
                 "filter": False,
                 "v_cmd": [0.0] * 6,
                 "joint_hold": True,
@@ -360,11 +364,17 @@ class ControllerService:
             connected=bool(row.get("connected")),
         )
 
-    def _idle_request(self, *, completed_label: str | None = None) -> ModeRequest:
+    def _idle_request(
+        self,
+        *,
+        completed_label: str | None = None,
+        completed_task_policy: str | None = None,
+    ) -> ModeRequest:
         return idle_after_command(
             dof=self._dof,
             pad_source=self._pad_source_present(),
             completed_label=completed_label,
+            completed_task_policy=completed_task_policy,
         )
 
     @property
@@ -1455,7 +1465,12 @@ class ControllerService:
                     err_code=0,
                 )
                 if self._pending is None:
-                    self._pending = self._idle_request(completed_label=phase.label)
+                    self._pending = self._idle_request(
+                        completed_label=phase.label,
+                        completed_task_policy=(
+                            req.payload.get("task_policy") if not velocity_loop else None
+                        ),
+                    )
                     self._pending_commanded = False
 
 

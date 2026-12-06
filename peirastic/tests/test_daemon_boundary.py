@@ -189,14 +189,15 @@ def test_idle_request_forwards_icra_completion_label() -> None:
 
 
 @pytest.mark.parametrize(
-    ("completed_label", "expected_idle_mode"),
+    ("completed_mode", "completed_label", "task_policy", "expected_idle_mode"),
     [
-        ("icra_movej", Mode.TRACK_CARTESIAN),
-        ("ordinary_movej", Mode.SERVO_TWIST),
+        (Mode.MOVEJ, "icra_movej", None, Mode.TRACK_CARTESIAN),
+        (Mode.MOVEJ, "ordinary_movej", None, Mode.SERVO_TWIST),
+        (Mode.CARTESIAN_PTP, "calibration_pose", "payload_id", Mode.SERVO_TWIST),
     ],
 )
-def test_finite_movej_completion_installs_expected_idle(
-    monkeypatch, completed_label, expected_idle_mode
+def test_finite_move_completion_installs_expected_idle(
+    monkeypatch, completed_mode, completed_label, task_policy, expected_idle_mode
 ) -> None:
     """Exercise the daemon's finite completion → idle handoff branch."""
 
@@ -221,16 +222,14 @@ def test_finite_movej_completion_installs_expected_idle(
         runner_labels.append(str(phase.label))
         step = SimpleNamespace(q_send=np.zeros(8), slack_norm=0.0)
         if len(runner_labels) == 1:
-            # A command received while the initial idle proxy is running is
-            # queued as a finite MOVEJ and stops the old runner.
+            payload = {"label": completed_label, "q_target": np.zeros(8).tolist()}
+            if task_policy is not None:
+                payload["task_policy"] = task_policy
             svc.hub.polls = [
                 (
                     Cmd.SET_MODE,
                     77,
-                    ModeRequest(
-                        Mode.MOVEJ,
-                        {"label": completed_label, "q_target": np.zeros(8).tolist()},
-                    ),
+                    ModeRequest(completed_mode, payload),
                 )
             ]
             kwargs["on_step"](
@@ -242,9 +241,9 @@ def test_finite_movej_completion_installs_expected_idle(
                 0.0,
             )
         elif len(runner_labels) == 2:
-            assert svc.mode == Mode.MOVEJ
+            assert svc.mode == completed_mode
         else:
-            # The third phase is the idle request installed after MOVEJ
+            # The third phase is the idle request installed after the finite move
             # completion. Stop the synthetic daemon after observing it.
             assert svc.mode == expected_idle_mode
             svc._stop = True
@@ -257,7 +256,7 @@ def test_finite_movej_completion_installs_expected_idle(
 
     assert [req.mode for req in compiled] == [
         Mode.SERVO_TWIST,
-        Mode.MOVEJ,
+        completed_mode,
         expected_idle_mode,
     ]
     assert compiled[1].payload["label"] == completed_label
@@ -267,6 +266,15 @@ def test_finite_movej_completion_installs_expected_idle(
             "task_policy": "track",
             "label": "icra_wait",
         }
+    elif task_policy == "payload_id":
+        assert compiled[2].payload == {
+            "task_policy": "payload_id",
+            "label": "payload_id_wait",
+            "filter": False,
+            "v_cmd": [0.0] * 6,
+            "joint_hold": True,
+        }
+        assert svc.dof == 8
     else:
         assert compiled[2].payload["task_policy"] == "track"
     done = [
@@ -274,7 +282,7 @@ def test_finite_movej_completion_installs_expected_idle(
         for event in _publish_events(svc)
         if event.get("status") == Status.DONE
     ]
-    assert done and done[-1]["mode"] == Mode.MOVEJ
+    assert done and done[-1]["mode"] == completed_mode
 
 
 def test_pending_dof_runs_transition_hold_then_installs_queued_mode(monkeypatch):

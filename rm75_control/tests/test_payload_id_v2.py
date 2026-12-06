@@ -628,7 +628,7 @@ def test_payload_campaign_keyboard_interrupt_keeps_recoverable_restore(monkeypat
             events.append(("close", bool(stop), bool(self._restore_blocked)))
 
     monkeypatch.setattr(campaign, "PayloadIdCampaign", FakeCampaign)
-    monkeypatch.setattr(campaign, "fit_hardware_log", lambda *a, **k: events.append(("fit",)))
+    monkeypatch.setattr(campaign, "fit_hardware_log", lambda *a, **k: events.append(("fit", k)))
 
     rc = campaign.run_hardware_campaign(
         {},
@@ -640,8 +640,174 @@ def test_payload_campaign_keyboard_interrupt_keeps_recoverable_restore(monkeypat
     assert rc == 130
     assert ("classify", "keyboard_interrupt") in events
     assert ("close", True, False) in events
-    assert ("fit",) in events
+    fit = next(item for item in events if item[0] == "fit")
+    assert fit[1]["promote_live"] is False
+    assert fit[1]["campaign_complete"] is False
+    assert fit[1]["collection_status"] == "incomplete_rc_130"
     assert "collection incomplete (rc=130)" in capsys.readouterr().out
+
+
+def test_payload_campaign_qualified_completion_promotes(monkeypatch, tmp_path):
+    import rm75_control.force.compensation.v2.campaign as campaign
+
+    events = []
+
+    class FakeCampaign:
+        def __init__(self, cfg, log_csv, *, out_json, opts):
+            del cfg, log_csv, out_json, opts
+            self.kin = object()
+            self.contract = object()
+            self.rec = SimpleNamespace(invalid=False)
+
+        def run(self):
+            return 0
+
+        def close(self, *, stop):
+            events.append(("close", bool(stop)))
+
+    monkeypatch.setattr(campaign, "PayloadIdCampaign", FakeCampaign)
+    monkeypatch.setattr(campaign, "fit_hardware_log", lambda *a, **k: events.append(("fit", k)))
+
+    rc = campaign.run_hardware_campaign(
+        {},
+        tmp_path / "payload.csv",
+        out_json=tmp_path / "payload.json",
+        opts=campaign.CampaignOpts(skip_movej=True, p1_only=True),
+    )
+
+    assert rc == 0
+    fit = next(item for item in events if item[0] == "fit")
+    assert fit[1]["promote_live"] is True
+    assert fit[1]["campaign_complete"] is True
+    assert fit[1]["collection_status"] == "complete"
+    assert ("close", False) in events
+
+    events.clear()
+    rc = campaign.run_hardware_campaign(
+        {"output": {"auto_promote_live": False}},
+        tmp_path / "payload-no-promote.csv",
+        out_json=tmp_path / "payload-no-promote.json",
+        opts=campaign.CampaignOpts(skip_movej=True, p1_only=True),
+    )
+    assert rc == 0
+    fit = next(item for item in events if item[0] == "fit")
+    assert fit[1]["promote_live"] is False
+
+
+def test_payload_campaign_recorder_invalid_after_close_stays_candidate(monkeypatch, tmp_path):
+    import rm75_control.force.compensation.v2.campaign as campaign
+
+    events = []
+
+    class FakeCampaign:
+        def __init__(self, cfg, log_csv, *, out_json, opts):
+            del cfg, log_csv, out_json, opts
+            self.kin = object()
+            self.contract = object()
+            self.rec = SimpleNamespace(invalid=True)
+
+        def run(self):
+            return 0
+
+        def close(self, *, stop):
+            events.append(("close", bool(stop)))
+
+    monkeypatch.setattr(campaign, "PayloadIdCampaign", FakeCampaign)
+    monkeypatch.setattr(campaign, "fit_hardware_log", lambda *a, **k: events.append(("fit", k)))
+
+    rc = campaign.run_hardware_campaign(
+        {},
+        tmp_path / "payload.csv",
+        out_json=tmp_path / "payload.json",
+        opts=campaign.CampaignOpts(skip_movej=True, p1_only=True),
+    )
+
+    assert rc == 2
+    fit = next(item for item in events if item[0] == "fit")
+    assert fit[1]["promote_live"] is False
+    assert fit[1]["campaign_complete"] is False
+    assert fit[1]["collection_status"] == "incomplete_rc_2"
+    assert ("close", False) in events
+
+
+def test_interrupted_campaign_keeps_live_document_and_writes_candidate(monkeypatch, tmp_path):
+    """The real wrapper path fits a partial log without replacing live m/h/b."""
+
+    import json
+
+    import rm75_control.force.compensation.v2.campaign as campaign
+
+    live = tmp_path / "force_id_phi.json"
+    live.write_text(json.dumps({"sentinel": "previous-qualified-fit"}) + "\n")
+    before = live.read_bytes()
+    monkeypatch.setattr(campaign, "PHI_JSON", live)
+
+    poses = build_default_set(n_train=14, n_holdout=4)
+    mass, h = 0.53, np.array([-0.005, -0.006, -0.026])
+    bias = np.array([0.1, -0.05, 0.02, 0.001, 0.0, -0.002])
+    windows = []
+    for i, g in enumerate(poses.train_g):
+        wrench = np.concatenate([gravity_force_link7(mass, g, bias[:3]), np.cross(g, h) + bias[3:]])
+        windows.append(StaticWindow(g, wrench, t_s=float(i), is_train=True, block_id=i // 4, name=f"p{i}"))
+    for i, g in enumerate(poses.holdout_g):
+        wrench = np.concatenate([gravity_force_link7(mass, g, bias[:3]), np.cross(g, h) + bias[3:]])
+        windows.append(StaticWindow(g, wrench, t_s=100.0 + i, is_train=False, block_id=99, name=f"h{i}"))
+    monkeypatch.setattr(campaign, "windows_from_csv", lambda *args: windows)
+
+    class FakeCampaign:
+        def __init__(self, cfg, log_csv, *, out_json, opts):
+            del cfg, log_csv, out_json, opts
+            self.kin = SimpleNamespace(R_LT=np.eye(3), r_LT_L=np.zeros(3))
+            self.contract = FrameContract.from_yaml(CONFIG_FORCE)
+            self.rec = SimpleNamespace(invalid=False)
+            self._restore_blocked = False
+
+        def run(self):
+            raise KeyboardInterrupt
+
+        def _hard_fault_active(self, reason):
+            del reason
+            return False
+
+        def close(self, *, stop):
+            assert stop is True
+
+    monkeypatch.setattr(campaign, "PayloadIdCampaign", FakeCampaign)
+
+    csv_path = tmp_path / "partial.csv"
+    csv_path.write_text("phase_id,record_enable\n")
+    rc = campaign.run_hardware_campaign(
+        {},
+        csv_path,
+        out_json=live,
+        opts=campaign.CampaignOpts(skip_movej=True, p1_only=True),
+    )
+
+    assert rc == 130
+    assert live.read_bytes() == before
+    candidate = tmp_path / "force_id_phi.candidate.json"
+    assert candidate.is_file()
+    doc = json.loads(candidate.read_text())
+    assert doc["validation"]["campaign_complete"] is False
+    assert doc["validation"]["collection_status"] == "incomplete_rc_130"
+
+
+def test_fit_only_is_always_candidate_only(monkeypatch, tmp_path):
+    import peirastic.apps.identify_payload as identify_payload
+    import rm75_control.force.compensation.v2.campaign as campaign
+
+    events = []
+    monkeypatch.setattr(
+        identify_payload,
+        "load_v2_yaml",
+        lambda _path: {"output": {"auto_promote_live": True}},
+    )
+    monkeypatch.setattr(campaign, "fit_hardware_log", lambda *a, **k: events.append(k))
+
+    csv_path = tmp_path / "partial.csv"
+    assert identify_payload.main(["--fit-only", str(csv_path)]) == 0
+    assert events[-1]["promote_live"] is False
+    assert events[-1]["collection_status"] == "fit_only_candidate"
 
 
 def test_payload_servo_failure_identifies_requested_phase():

@@ -960,7 +960,9 @@ class PayloadIdCampaign:
         rc = self._wait_done(self.arm.last_seq, timeout_s=45.0)
         if rc != 0:
             raise CampaignAbort(f"PTP {target.name} {rc} ({self.CODE_NAMES.get(rc, rc)})")
-        # Cover Window A's default track idle before it can recouple the rail.
+        # The daemon leaves the payload-ID joint posture active after PTP;
+        # enter the explicitly labelled hold to start settling without
+        # allowing Window A's default track policy to recouple the rail.
         self._enter_servo(hold=False, label=f"payload_id_hold_{target.name}")
 
     def _wait_still(self, timeout_s: float, qdot_lim: float) -> None:
@@ -1069,6 +1071,15 @@ class PayloadIdCampaign:
                 except CampaignAbort:
                     raise
         print(f"[P1] recorded {len(done)}/{len(targets)}", flush=True)
+        planned = {str(t.name) for t in targets}
+        recorded = {str(t.name) for t in done}
+        missing = sorted(planned - recorded)
+        if missing:
+            raise CampaignAbort(
+                "incomplete_static_collection "
+                f"{len(recorded)}/{len(planned)} "
+                f"missing={','.join(missing[:4])}"
+            )
         return done
 
     def _taught_mid_target(self, q_mid: np.ndarray) -> StaticTarget:
@@ -1181,8 +1192,6 @@ class PayloadIdCampaign:
         # used to fire native SET_RAIL_MODE on the live 200 Hz runner and
         # miss the 20 ms handshake (solve itself was ~6 ms).
         self._hold_seconds(0.2, record=False)
-        if self.rec.invalid:
-            print("[WARN] recorder marked invalid (overflow/gaps) — sidecar still written", flush=True)
         return 0
 
 
@@ -1388,6 +1397,24 @@ def _delay_from_motion(
     )
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    """Compare output paths without requiring either file to exist."""
+
+    try:
+        return Path(left).resolve() == Path(right).resolve()
+    except OSError:
+        # ``resolve`` is normally non-strict, but retain a lexical fallback
+        # for unusual mounted paths so the safety guard never disappears.
+        return Path(left).absolute() == Path(right).absolute()
+
+
+def _candidate_sidecar_path(path: Path) -> Path:
+    """Return a non-live result path for a fit that must not be promoted."""
+
+    path = Path(path)
+    return path.with_name(f"{path.stem}.candidate{path.suffix}")
+
+
 def fit_hardware_log(
     path: Path,
     cfg: dict,
@@ -1395,6 +1422,9 @@ def fit_hardware_log(
     out_json: Path,
     kin: RobotKinematics | None = None,
     contract: FrameContract | None = None,
+    promote_live: bool | None = None,
+    campaign_complete: bool | None = None,
+    collection_status: str | None = None,
 ) -> dict[str, Any]:
     kin = kin or load_id_kinematics()
     contract = contract or FrameContract.from_yaml(CONFIG_FORCE)
@@ -1413,7 +1443,14 @@ def fit_hardware_log(
     )
     fit = fit_static_windows(windows, Sigma=Sigma, **fit_kw)
     limit_n = float(st.get("outlier_force_n", 1.5))
-    rejected = force_outlier_windows(windows, fit, limit_n=limit_n)
+    # Outlier rejection is a training-only refit decision. Holdout poses must
+    # remain in ``windows`` so their independent residuals stay visible in the
+    # diagnostic sidecar and never influence which m/h/b fit is published.
+    rejected = force_outlier_windows(
+        [w for w in windows if w.is_train],
+        fit,
+        limit_n=limit_n,
+    )
     if rejected:
         dropped = {id(window) for window, _error in rejected}
         kept = [w for w in windows if id(w) not in dropped]
@@ -1562,6 +1599,10 @@ def fit_hardware_log(
     doc["phi_recommended"] = rec
     doc["validation"]["force_dynamic_valid"] = bool(delay is not None and not delay_rejected(delay))
     doc["validation"]["moment_dynamic_valid"] = bool(iner is not None and iner.moment_dynamic_valid)
+    if campaign_complete is not None:
+        doc["validation"]["campaign_complete"] = bool(campaign_complete)
+    if collection_status is not None:
+        doc["validation"]["collection_status"] = str(collection_status)
     if iner is not None:
         doc["validation"]["unmodeled_inertia_torque_bound_nm"] = iner.unmodeled_bound_nm
     if delay is not None:
@@ -1582,17 +1623,31 @@ def fit_hardware_log(
         "per_pose_residual": residuals,
     }
     doc["provenance"]["source_log_sha256"] = [str(path)]
-    write_phi_v2(out_json, doc)
-    live_on = bool((cfg.get("output") or {}).get("auto_promote_live", True))
+    live_on = (
+        bool((cfg.get("output") or {}).get("auto_promote_live", True))
+        if promote_live is None
+        else bool(promote_live)
+    )
+    if campaign_complete is False:
+        live_on = False
+    requested_out = Path(out_json)
+    # A failed/explicitly non-promoting fit must never use --out as an alias
+    # for the live file. Keep the fitted diagnostic, but move it to a clearly
+    # named candidate sidecar instead of replacing the parameters Window A is
+    # currently using.
+    sidecar_out = requested_out
+    if not live_on and _same_path(requested_out, PHI_JSON):
+        sidecar_out = _candidate_sidecar_path(requested_out)
+    write_phi_v2(sidecar_out, doc)
     print_summary(
         phi_mhb,
         frame_cfg,
         rms_all=rms_all,
         per_pose=summary_poses,
-        out_json=PHI_JSON if live_on else out_json,
+        out_json=PHI_JSON if live_on else sidecar_out,
         parameter_frame="link_7",
     )
-    print(f"[OK] sidecar {out_json}", flush=True)
+    print(f"[OK] sidecar {sidecar_out}", flush=True)
     if live_on:
         promote_mhb_to_live(
             PHI_JSON,
@@ -1627,7 +1682,15 @@ def run_hardware_campaign(
         f"MOVEJ={'skip' if opts.skip_movej else 'mid'}  {dyn}",
         flush=True,
     )
-    print("[PLAN] force off; writes m,h,b to live force_id_phi.json  I=0", flush=True)
+    auto_promote = bool((cfg.get("output") or {}).get("auto_promote_live", True))
+    if auto_promote:
+        print(
+            "[PLAN] force off; a complete valid capture may publish m,h,b to live "
+            "force_id_phi.json  I=0",
+            flush=True,
+        )
+    else:
+        print("[PLAN] force off; live promotion disabled; fit remains candidate-only", flush=True)
     camp = PayloadIdCampaign(cfg, log_csv, out_json=out_json, opts=opts)
     rc = 1
     stop = True
@@ -1646,10 +1709,33 @@ def run_hardware_campaign(
         rc = 2
     finally:
         camp.close(stop=stop)
+    # Queue overflow is set by the recorder callback and can race with the
+    # final writer drain. Check it only after close() has joined that writer so
+    # a nominal rc=0 cannot publish an invalid capture.
+    if rc == 0 and bool(getattr(getattr(camp, "rec", None), "invalid", False)):
+        print("[ABORT] recorder marked invalid after capture", flush=True)
+        rc = 2
     if rc != 0:
-        print(f"[FIT] collection incomplete (rc={rc}); fitting the samples already recorded", flush=True)
+        print(
+            f"[FIT] collection incomplete (rc={rc}); fitting the samples already recorded "
+            "as candidate-only",
+            flush=True,
+        )
+    promote_live = bool(
+        rc == 0
+        and bool((cfg.get("output") or {}).get("auto_promote_live", True))
+    )
     try:
-        fit_hardware_log(log_csv, cfg, out_json=out_json, kin=camp.kin, contract=camp.contract)
+        fit_hardware_log(
+            log_csv,
+            cfg,
+            out_json=out_json,
+            kin=camp.kin,
+            contract=camp.contract,
+            promote_live=promote_live,
+            campaign_complete=bool(rc == 0),
+            collection_status="complete" if rc == 0 else f"incomplete_rc_{rc}",
+        )
     except Exception as exc:
         print(f"[FIT] no sidecar: {exc}", flush=True)
         if rc == 0:

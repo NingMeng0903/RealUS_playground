@@ -234,7 +234,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.fit_only is not None:
-        fit_hardware_log(args.fit_only, cfg, out_json=args.out)
+        # A CSV supplied to --fit-only has no trustworthy campaign-completion
+        # manifest. Always keep it candidate-only, even when the YAML normally
+        # enables auto-promotion. Hardware campaigns can publish only after
+        # their own phase and recorder gates have completed.
+        cfg.setdefault("output", {})["auto_promote_live"] = False
+        fit_hardware_log(
+            args.fit_only,
+            cfg,
+            out_json=args.out,
+            promote_live=False,
+            campaign_complete=None,
+            collection_status="fit_only_candidate",
+        )
         return 0
     log = args.log_csv or (LOG_DIR / "payload_id_v2.csv")
     try:
