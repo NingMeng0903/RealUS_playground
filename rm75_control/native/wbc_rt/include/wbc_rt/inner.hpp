@@ -364,6 +364,16 @@ class InnerLoop {
     double homotopy_s = 0.0;
     Vec6 last_tcp_est = Vec6::Zero();
     Vec8 last_qdot_qp = Vec8::Zero();
+    double q_hat = 0.0;
+    double v_hat = 0.0;
+    double last_sample_t = -1.0;
+    Vec8 sec_qdot = Vec8::Zero();
+    Vec8 sec_acc = Vec8::Zero();
+    Vec8 sec_target = Vec8::Zero();
+    Vec8 sec_lpf = Vec8::Zero();
+    double sec_age = 1e9;
+    Vec8 gN_lpf = Vec8::Zero();
+    bool gN_lpf_init = false;
   };
   HistorySnap capture_history() const;
   void restore_history(const HistorySnap& s);
@@ -593,6 +603,7 @@ class InnerLoop {
   double rocking_upper_ = std::numeric_limits<double>::infinity();
   TaskWeightState task_weight_;
   bool pending_valid_ = false;
+  uint32_t p0_conflict_streak_ = 0;
   HistorySnap pending_;
   HistorySnap committed_snap_;
 };

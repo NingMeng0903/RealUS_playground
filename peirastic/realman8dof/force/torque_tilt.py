@@ -205,6 +205,8 @@ class TorqueTilt:
         self._cop_x_watch = float("nan")
         self._cop_stall_t = 0.0
         self._windup_ticks = 0
+        self._last_theta_base = 0.0
+        self._last_integrated_dt = 0.0
 
     def prepare(self, f_ext, f_des, *, measurement_id: int, **kwargs) -> float:
         """Advance contact/CoP/pose observations once; defer command integration."""
@@ -220,6 +222,8 @@ class TorqueTilt:
             self._proposal_telemetry = self.telemetry()
         finally:
             self._w, self.omega_y, self.theta_tilt, self.stuck = before
+            self._last_theta_base = float(self.theta_tilt)
+            self._last_integrated_dt = 0.0
         # A contact rising edge establishes a new angle origin as an observed
         # event, even when the candidate's command integration is rejected.
         if self._was_contact and not was_contact:
@@ -247,6 +251,8 @@ class TorqueTilt:
             # the next proposal's existing angle guard sees the full integral.
             self.theta_tilt = origin + omega * dt
             self.stuck = abs(omega) <= 1e-12
+        self._last_theta_base = float(self.theta_tilt)
+        self._last_integrated_dt = 0.0
         self._pending_command = None
 
     def abort(self) -> None:
@@ -255,11 +261,32 @@ class TorqueTilt:
         self._pending_command = None
 
     def note_executed_omega(self, accepted_omega: float, dt_s: float) -> None:
-        """Pull the admittance state toward the executed command when saturated."""
+        """Pull the admittance state toward the executed command when saturated.
+
+        On direct ``update()`` ticks (non-transactional callers), also rebase
+        ``theta_tilt`` from the commanded increment to the executed increment so
+        inner-loop joint/comfort limits cannot wind the angle cap to ±150 deg.
+        """
         accepted = float(accepted_omega)
         dt = float(dt_s)
         if not math.isfinite(accepted) or not math.isfinite(dt) or dt <= 0.0:
             return
+        if self._last_integrated_dt > 0.0:
+            self.theta_tilt = float(
+                np.clip(
+                    self._last_theta_base + accepted * self._last_integrated_dt,
+                    -self.cfg.theta_max_rad,
+                    self.cfg.theta_max_rad,
+                )
+            )
+            self.tilt_capped = bool(
+                self.engaged
+                and (
+                    self.theta_tilt >= self.cfg.theta_max_rad
+                    or self.theta_tilt <= -self.cfg.theta_max_rad
+                )
+            )
+            self._last_integrated_dt = 0.0
         proposed = float(self._w)
         if abs(proposed) > 1e-6 and abs(accepted) < 0.25 * abs(proposed):
             self._windup_ticks += 1
@@ -453,10 +480,12 @@ class TorqueTilt:
         self._w += float(np.clip(target - self._w, -cfg.a_max * dt, cfg.a_max * dt))
         self._w = float(np.clip(self._w, -cfg.vmax_rad_s, cfg.vmax_rad_s))
         self.omega_y = self._w
-        self.theta_tilt += self._w * dt
+        prev_theta = float(self.theta_tilt)
         self.theta_tilt = float(
-            np.clip(self.theta_tilt, -cfg.theta_max_rad, cfg.theta_max_rad)
+            np.clip(prev_theta + self._w * dt, -cfg.theta_max_rad, cfg.theta_max_rad)
         )
+        self._last_theta_base = prev_theta
+        self._last_integrated_dt = float(dt)
         self.stuck = abs(self._w) <= 1e-12
         return self._w
 

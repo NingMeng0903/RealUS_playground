@@ -89,6 +89,7 @@ void PostureRetarget::begin_unplanned(const Vec8& q, const Vec6& pose) {
 }
 
 void PostureRetarget::follow_live(const Vec8& q, const Vec6& pose, double dt) {
+  branch_ = srs::branch_from_q(q);
   const double live_psi = fold_psi_to_positive(srs::psi_from_q(q));
   const double d_live = pose[1] - q[0];
   dt = std::max(dt, 0.0);

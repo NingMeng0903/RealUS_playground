@@ -87,6 +87,7 @@ class NativeWbcClient:
         self._notify: socket.socket | None = None
         self._transaction_lock = threading.RLock()
         self._cfg_path: Path | None = None
+        self._stderr_path: Path | None = None
         self._seq = 0
         self._started = False
         self._pending_commit_seq = 0
@@ -161,6 +162,8 @@ class NativeWbcClient:
         env["OMP_WAIT_POLICY"] = "PASSIVE"
         self._notify, child_notify = socket.socketpair()
         self._notify.setblocking(False)
+        self._stderr_path = self._cfg_path.parent / "wbc_rt.stderr.log"
+        stderr_fh = open(self._stderr_path, "wb")
         try:
             self._proc = subprocess.Popen([
                 str(binary),
@@ -173,8 +176,9 @@ class NativeWbcClient:
                 "--notify-fd",
                 str(child_notify.fileno()),
             ], env=env, pass_fds=(child_notify.fileno(),),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=subprocess.DEVNULL, stderr=stderr_fh)
         finally:
+            stderr_fh.close()
             child_notify.close()
         if self._proc is not None and self._proc.pid:
             try:
@@ -189,8 +193,10 @@ class NativeWbcClient:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
+                tail = self._read_stderr_tail()
+                suffix = f" stderr={tail!r}" if tail else ""
                 raise RuntimeError(
-                    f"wbc_rt exited during start (code {self._proc.returncode})"
+                    f"wbc_rt exited during start (code {self._proc.returncode}){suffix}"
                 )
             if int(self._out["status"][0]) == P.STATUS_READY:
                 out_magic = int(self._out["magic"][0])
@@ -238,6 +244,19 @@ class NativeWbcClient:
         if self._cfg_path is not None:
             shutil.rmtree(self._cfg_path.parent, ignore_errors=True)
             self._cfg_path = None
+        self._stderr_path = None
+
+    def _read_stderr_tail(self, max_bytes: int = 512) -> str:
+        path = getattr(self, "_stderr_path", None)
+        if path is None:
+            return ""
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            return ""
+        if not data:
+            return ""
+        return data[-max_bytes:].decode("utf-8", errors="replace").strip()
 
     def abort_pending(self) -> None:
         self._abort_next = True
@@ -317,10 +336,12 @@ class NativeWbcClient:
                 wait = Path(f"/proc/{pid}/wchan").read_text().strip()[:48]
             except (OSError, IndexError):
                 pass
+        tail = self._read_stderr_tail()
+        stderr_part = f" native_stderr={tail!r}" if tail else ""
         return (f"observed_reply_seq={reply} native_state={state} "
                 f"native_cpu_ms={cpu_ms:.2f} native_runqueue_ms={queue_ms:.2f} "
                 f"client_cpu_ms={max(0.0, time.thread_time() - self._request_thread_cpu_s) * 1000:.2f} "
-                f"native_wchan={wait}")
+                f"native_wchan={wait}{stderr_part}")
 
     def _notify_request(self) -> None:
         if self._notify is not None:

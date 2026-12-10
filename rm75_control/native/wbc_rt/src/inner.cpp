@@ -234,8 +234,11 @@ Collision::Collision(pinocchio::Model& model, const Config& cfg)
       std::string na = line.substr(a0 + 1, a1 - a0 - 1);
       std::string nb = line.substr(a1 + 1, a2 - a1 - 1);
       auto trim = [](std::string s) {
-        while (!s.empty() && (s.front() == ' ' || s.front() == '"')) s.erase(s.begin());
-        while (!s.empty() && (s.back() == ' ' || s.back() == '"')) s.pop_back();
+        auto is_trim = [](char c) {
+          return c == ' ' || c == '\t' || c == '\r' || c == '"' || c == '\'';
+        };
+        while (!s.empty() && is_trim(s.front())) s.erase(s.begin());
+        while (!s.empty() && is_trim(s.back())) s.pop_back();
         return s;
       };
       na = trim(na);
@@ -345,12 +348,29 @@ int Collision::build_rows(pinocchio::Data& data, MatX* jac, VecX* lower, std::ve
                            res.nearest_points[0][2]);
     h.pb = Eigen::Vector3d(res.nearest_points[1][0], res.nearest_points[1][1],
                            res.nearest_points[1][2]);
-    // Same witness normal as Python: (p_a - p_b).  coal's res.normal can flip.
-    const Eigen::Vector3d n_ab = h.pa - h.pb;
-    const double n_norm = n_ab.norm();
-    h.n = (n_norm > 1e-9) ? (n_ab / n_norm) : Eigen::Vector3d(0.0, 0.0, 1.0);
     h.ga = static_cast<int>(geom_model_.collisionPairs[i].first);
     h.gb = static_cast<int>(geom_model_.collisionPairs[i].second);
+    // Separating normal from B to A. When separated (d > 0), (p_a - p_b) points
+    // from B to A; when penetrating (d < 0), witnesses swap sides so (p_b - p_a)
+    // points from B to A. For grazing contact (|p_a - p_b| <= 1e-9), fall back to
+    // -res.normal (coal's normal points A -> B), then bounding-sphere centers.
+    const Eigen::Vector3d n_ab = (d < 0.0) ? (h.pb - h.pa) : (h.pa - h.pb);
+    const double n_norm = n_ab.norm();
+    if (n_norm > 1e-9) {
+      h.n = n_ab / n_norm;
+    } else {
+      const Eigen::Vector3d n_coal(-res.normal[0], -res.normal[1], -res.normal[2]);
+      const double nc_norm = n_coal.allFinite() ? n_coal.norm() : 0.0;
+      if (nc_norm > 1e-9) {
+        h.n = n_coal / nc_norm;
+      } else {
+        const Eigen::Vector3d n_ctr =
+            world_centers_[static_cast<std::size_t>(h.ga)] -
+            world_centers_[static_cast<std::size_t>(h.gb)];
+        const double ctr_norm = n_ctr.norm();
+        h.n = (ctr_norm > 1e-9) ? (n_ctr / ctr_norm) : Eigen::Vector3d(0.0, 0.0, 1.0);
+      }
+    }
     hits.push_back(h);
   }
   std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.d < b.d; });
@@ -458,6 +478,16 @@ InnerLoop::HistorySnap InnerLoop::capture_history() const {
   s.homotopy_s = homotopy_s_;
   s.last_tcp_est = last_tcp_est_;
   s.last_qdot_qp = last_qdot_qp_;
+  s.q_hat = q_hat_;
+  s.v_hat = v_hat_;
+  s.last_sample_t = last_sample_t_;
+  s.sec_qdot = sec_qdot_;
+  s.sec_acc = sec_acc_;
+  s.sec_target = sec_target_;
+  s.sec_lpf = sec_lpf_;
+  s.sec_age = sec_age_;
+  s.gN_lpf = gN_lpf_;
+  s.gN_lpf_init = gN_lpf_init_;
   return s;
 }
 
@@ -488,6 +518,16 @@ void InnerLoop::restore_history(const HistorySnap& s) {
   homotopy_s_ = s.homotopy_s;
   last_tcp_est_ = s.last_tcp_est;
   last_qdot_qp_ = s.last_qdot_qp;
+  q_hat_ = s.q_hat;
+  v_hat_ = s.v_hat;
+  last_sample_t_ = s.last_sample_t;
+  sec_qdot_ = s.sec_qdot;
+  sec_acc_ = s.sec_acc;
+  sec_target_ = s.sec_target;
+  sec_lpf_ = s.sec_lpf;
+  sec_age_ = s.sec_age;
+  gN_lpf_ = s.gN_lpf;
+  gN_lpf_init_ = s.gN_lpf_init;
 }
 
 void InnerLoop::handle_pending_flags(uint32_t flags) {
@@ -554,6 +594,7 @@ void InnerLoop::stop() {
   sec_lpf_.setZero();
   gN_lpf_.setZero();
   gN_lpf_init_ = false;
+  p0_conflict_streak_ = 0;
   clear_rail_box_tel();
 }
 
@@ -626,6 +667,7 @@ void InnerLoop::reset(const Vec8& q0) {
   m_diag_init_ = false;
   box_t_init_ = false;
   pending_valid_ = false;
+  p0_conflict_streak_ = 0;
   pending_ = HistorySnap();
   committed_snap_ = HistorySnap();
   sigma_row_active_ = false;
@@ -654,6 +696,7 @@ void InnerLoop::begin_hybrid(const Vec8& q_meas, const Vec8& qdot_applied) {
   q_star_signs_ = q_nominal_;
   kin_.update(q_meas);
   slack_hold_latched_ = false;
+  p0_conflict_streak_ = 0;
 }
 
 void InnerLoop::set_rail_mode(uint32_t mode, uint32_t style, double q_ref, bool has_ref) {
@@ -888,12 +931,19 @@ void InnerLoop::apply_velocity_box(const Vec8& q_geom, const Vec8& q_cmd, const 
     const double olo = (*lo)[0];
     const double ohi = (*hi)[0];
     for (int i = 0; i < kNv; ++i) {
-      double p_lo = (q_lo_[i] + m[i] - q_geom[i]) / dt;
-      double p_hi = (q_hi_[i] - m[i] - q_geom[i]) / dt;
-      if (i == 0) {
-        if (q_geom[0] < q_lo_[0] + m[0]) p_lo = std::min(p_lo, 0.0);
-        if (q_geom[0] > q_hi_[0] - m[0]) p_hi = std::max(p_hi, 0.0);
-      }
+      // Bound both measured state (q_geom) and the integration base (q_cmd)
+      // so servo lag (q_cmd ahead of q_geom) cannot make a QP-feasible qdot
+      // overshoot [q_lo_, q_hi_] at final q_send admission.  Inside the soft
+      // margin [q_hi - m, q_hi] (or [q_lo, q_lo + m]), block further outward
+      // motion (<= 0 / >= 0) without demanding an impossible one-tick jump.
+      const double q_lo_ref = std::min(q_geom[i], q_cmd[i]);
+      const double q_hi_ref = std::max(q_geom[i], q_cmd[i]);
+      const double hard_p_lo = (q_lo_[i] - q_lo_ref) / dt;
+      const double hard_p_hi = (q_hi_[i] - q_hi_ref) / dt;
+      const double soft_p_lo = (q_lo_[i] + m[i] - q_lo_ref) / dt;
+      const double soft_p_hi = (q_hi_[i] - m[i] - q_hi_ref) / dt;
+      const double p_lo = std::max(hard_p_lo, std::min(soft_p_lo, 0.0));
+      const double p_hi = std::min(hard_p_hi, std::max(soft_p_hi, 0.0));
       (*lo)[i] = std::max((*lo)[i], p_lo);
       (*hi)[i] = std::min((*hi)[i], p_hi);
     }
@@ -947,15 +997,25 @@ void InnerLoop::apply_velocity_box(const Vec8& q_geom, const Vec8& q_cmd, const 
       const double reaction = (i == 0) ? cfg_.rail_reaction_s : dt;
       const double toward_hi = stopping_velocity(re[i] - lead, a_max_[i], reaction);
       const double toward_lo = -stopping_velocity(re[i] + lead, a_max_[i], reaction);
+      const bool had_box = (*lo)[i] <= (*hi)[i] + 1.0e-12;
       double chi = std::min((*hi)[i], toward_hi);
       double clo = std::max((*lo)[i], toward_lo);
-      // The arm position/velocity intersection is a real hard constraint.
-      // Only the prismatic rail may use the legacy one-sided lead repair;
-      // repairing an arm conflict by copying the acceleration lower bound
-      // into its upper bound can publish a q_send beyond the URDF limit.
       if (i == 0 && clo > chi) {
         if (lead >= 0.0) chi = clo;
         else clo = chi;
+      } else if (i > 0 && had_box && clo > chi) {
+        // Tracking-lead (resync_err) reacts to delayed/jittered q_meas.  When
+        // the physical [pos ∩ vel ∩ accel ∩ jerk] box is already non-empty,
+        // clamp a sudden lead overshoot to maximum feasible braking *inside*
+        // that certified box rather than tripping p0_conflict.  Never repair a
+        // conflict that already existed before the lead bound.
+        if (toward_hi < (*lo)[i]) {
+          chi = (*lo)[i];
+          clo = (*lo)[i];
+        } else if (toward_lo > (*hi)[i]) {
+          clo = (*hi)[i];
+          chi = (*hi)[i];
+        }
       }
       (*hi)[i] = chi;
       (*lo)[i] = clo;
@@ -1013,6 +1073,28 @@ void InnerLoop::tighten_arm_approach_bounds(const Vec8& q, const Vec8& q_cmd,
     if (toward_hi) preview_hi[i] = std::min(preview_hi[i], speed);
     else preview_lo[i] = std::max(preview_lo[i], -speed);
   };
+  // Exact N-step discrete jerk viability against a constant velocity wall
+  // (v_max or an active branch wall): ensure braking at j_max from (qdot_prev, v)
+  // never forces next-tick jerk bounds across the wall.
+  auto jerk_viable_wall = [&](int i, bool toward_hi, double wall_v) {
+    const double a = a_max_[i];
+    const double j = j_max_[i];
+    if (!(a > 0.0 && j > 0.0 && h > 1.0e-9)) return;
+    const double jh2 = j * h * h;
+    const int n_max = std::min(8, std::max(1, static_cast<int>(std::ceil(a / (j * h)))));
+    double bound = wall_v;
+    for (int n = 1; n <= n_max; ++n) {
+      const double dn = static_cast<double>(n);
+      const double step_sum = 0.5 * dn * (dn + 1.0) * jh2;
+      if (toward_hi) {
+        bound = std::min(bound, (wall_v + dn * qdot_prev_[i] + step_sum) / (dn + 1.0));
+      } else {
+        bound = std::max(bound, (wall_v + dn * qdot_prev_[i] - step_sum) / (dn + 1.0));
+      }
+    }
+    if (toward_hi) preview_hi[i] = std::min(preview_hi[i], bound);
+    else preview_lo[i] = std::max(preview_lo[i], bound);
+  };
   // A linear damper requires distance >= speed * band / vmax. Reserve this
   // distance in addition to the braking distance, using the nearer of the
   // measured joint and the last committed position.
@@ -1022,16 +1104,24 @@ void InnerLoop::tighten_arm_approach_bounds(const Vec8& q, const Vec8& q_cmd,
     const double cap = vmax * clip(measured_distance / band, 0.0, 1.0);
     if (toward_hi) (*hi)[i] = std::min((*hi)[i], cap);
     else (*lo)[i] = std::max((*lo)[i], -cap);
-    if (vmax > 0.0)
+    if (vmax > 0.0) {
       preview(i, toward_hi, std::min(measured_distance, command_distance), band / vmax);
+      jerk_viable_wall(i, toward_hi, toward_hi ? cap : -cap);
+    }
   };
   for (int i = 1; i < kNv; ++i) {
+    jerk_viable_wall(i, true, v_max_[i]);
+    jerk_viable_wall(i, false, -v_max_[i]);
     if (cfg_.resync_err_rad > 0.0) {
       const double lead = q_cmd[i] - q[i];
       preview(i, true, cfg_.resync_err_rad - lead, dt);
       preview(i, false, cfg_.resync_err_rad + lead, dt);
     }
     if (!cfg_.branch_enabled) continue;
+    // Forearm roll (J5) and probe/flange roll (J7) do not define SRS branch
+    // flips (branch_from_q uses J2/J4/J6) and legitimately cross 0 during
+    // ultrasound probe orienting; do not lock them to static q_nominal signs.
+    if (i == 5 || i == 7) continue;
     const double qs = q_star_signs_[i];
     if (std::abs(qs) > cfg_.branch_target_eps) {
       const double sign = qs >= 0.0 ? 1.0 : -1.0;
@@ -1179,15 +1269,6 @@ bool InnerLoop::solve_hqp(const Mat6x8& J, const Vec6& v_cmd, const Vec8& q_geom
     lo[kCbfSlackBoundRow + i] = 0.0;
     if (!cbf_soft) hi[kCbfSlackBoundRow + i] = 0.0;
   }
-  // Hard CBF copy: same rows without the slack column.  admit_residual_task
-  // still refuses a box-only command that only works by spending clearance.
-  MatX C_hard = C;
-  VecX lo_hard = lo;
-  VecX hi_hard = hi;
-  for (int i = 0; i < kNCbfSlack; ++i) {
-    C_hard(kNv + i, kCbfSlackCol + i) = 0.0;
-    hi_hard[kCbfSlackBoundRow + i] = 0.0;
-  }
 
   MatX H1 = MatX::Zero(kNVar, kNVar);
   H1.topLeftCorner<kNv, kNv>().diagonal().array() += 1.0e-8;
@@ -1286,6 +1367,16 @@ bool InnerLoop::solve_hqp(const Mat6x8& J, const Vec6& v_cmd, const Vec8& q_geom
         std::min(2. * tolerance, (command_twist_upper_[i]-command_twist_lower_[i]) / 4.);
     lo[kCommandTwistRow+i] = command_twist_lower_[i] - shift + margin;
     hi[kCommandTwistRow+i] = command_twist_upper_[i] - shift - margin;
+  }
+  // Snapshot hard rows AFTER command_power and command_twist are populated
+  // (with CBF slack zeroed and rocking left open) so admit_residual_task
+  // certifies every hard P0/CBF/power/twist constraint.
+  MatX C_hard = C;
+  VecX lo_hard = lo;
+  VecX hi_hard = hi;
+  for (int i = 0; i < kNCbfSlack; ++i) {
+    C_hard(kNv + i, kCbfSlackCol + i) = 0.0;
+    hi_hard[kCbfSlackBoundRow + i] = 0.0;
   }
 
   auto set_rocking_tier = [&](uint32_t tier) {
@@ -1427,7 +1518,8 @@ bool InnerLoop::solve_hqp(const Mat6x8& J, const Vec6& v_cmd, const Vec8& q_geom
   VecX slack_w = VecX::Zero(kNPref);
   slack_w[0] = cfg_.sigma_slack_w;
   slack_w[1] = cfg_.branch_slack_w * dwell_scale_;
-  for (int k = 2; k < kNPref; ++k) slack_w[k] = cfg_.comfort_slack_w;
+  slack_w[2] = cfg_.j4_design_slack_w;
+  for (int k = 3; k < kNPref; ++k) slack_w[k] = cfg_.comfort_slack_w;
 
   MatX H2 = MatX::Zero(kNVar, kNVar);
   H2.topLeftCorner<kNv, kNv>() = h_reg.asDiagonal();
@@ -1653,8 +1745,9 @@ TickOut InnerLoop::step(const TickIn& in) {
     q_hat_ += v_pred * dt;
     v_hat_ = first_order_lpf(v_hat_, v_pred, dt, lpf_tau_from_fc(cfg_.observer_vel_lpf_hz));
     if (now > last_sample_t_ + 1e-9) {
-      const double age = std::max(0.0, now - (last_sample_t_ < 0 ? now : last_sample_t_));
-      const double innov = q_state[0] - (q_hat_ - v_pred * age);
+      // q_state[0] is the current-tick rail position; subtracting v_pred * (now - last_sample_t_)
+      // previously undid the prediction step above (dt) instead of encoder age.
+      const double innov = q_state[0] - q_hat_;
       q_hat_ += cfg_.observer_pos_gain * innov;
       v_hat_ += cfg_.observer_vel_gain * innov;
       last_sample_t_ = now;
@@ -2109,7 +2202,10 @@ TickOut InnerLoop::step(const TickIn& in) {
       Vec8 qp = q_prev, qm = q_prev;
       qp[i] += eps;
       qm[i] -= eps;
-      g[i] = (kin_.sew_psi(qp) - kin_.sew_psi(qm)) / (2 * eps);
+      const double dpsi = wrap_pi(kin_.sew_psi(qp) - kin_.sew_psi(qm)) / (2.0 * eps);
+      // Match the gradient sign to fold_psi_to_positive(psi) = |wrap_pi(psi)|
+      // so err = psi_cmd - |psi| always moves |psi| toward psi_cmd.
+      g[i] = (wrap_pi(psi) >= 0.0) ? dpsi : -dpsi;
     }
     const double lam = sr_damping_lambda(last_sigma_, cfg_.sr_lam0, cfg_.sr_sigma_ref,
                                          cfg_.sr_sigma_floor);
@@ -2378,10 +2474,11 @@ TickOut InnerLoop::step(const TickIn& in) {
     v_r_base_a_ = dt > 1.0e-12 ? (u_base_committed_ - base_previous) / dt : 0.0;
     v_r_ref_ = u_total_committed_;
     v_r_a_ = dt > 1.0e-12 ? (u_total_committed_ - total_previous) / dt : 0.0;
-    u_mid_committed_ = u_post_committed_ + d_star_dot_cmd_;
+    const double alpha_commit = rail_posture_alpha();
+    u_mid_committed_ = u_post_committed_ + alpha_commit * d_star_dot_cmd_;
     u_mid_applied_ = u_mid_committed_;
     if (published_ok && dt > 0.0) {
-      const double alpha = rail_posture_alpha();
+      const double alpha = alpha_commit;
       if (alpha < 1.0e-6) {
         mid_integ_ = -cfg_.kp_mid * e_d_;
       } else {
@@ -2520,6 +2617,9 @@ TickOut InnerLoop::step(const TickIn& in) {
   out.status = published_ok ? kStatusOk : kStatusFail;
   const Vec8 cand_q = out.q_cmd;
   const Vec8 cand_qd = out.qdot;
+  if (published_ok) {
+    p0_conflict_streak_ = 0;
+  }
   if (published_ok && !(in.flags & kInAutoCommit)) {
     pending_ = capture_history();
     pending_valid_ = true;
@@ -2528,9 +2628,24 @@ TickOut InnerLoop::step(const TickIn& in) {
     out.qdot = cand_qd;
   } else if (!published_ok) {
     pending_valid_ = false;
-    // A rejected prepare owns no publication. Retain the post-measurement
-    // rebase, but roll back speculative command/jerk/rail proposal history.
+    if (qp1_status_ == kQpP0Conflict) {
+      ++p0_conflict_streak_;
+    } else {
+      p0_conflict_streak_ = 0;
+    }
+    // A rejected speculative prepare (auto_commit=false) preserves committed
+    // velocity history so a caller can abort and retry cleanly.  Decay
+    // committed qdot history on auto_commit failure or repeated P0 box
+    // conflicts to break frozen jerk-history deadlocks.
     restore_history(committed_snap_);
+    const bool decay_now =
+        ((in.flags & kInAutoCommit) != 0) || (p0_conflict_streak_ >= 2);
+    if (decay_now && std::isfinite(cfg_.fail_qdot_decay) &&
+        cfg_.fail_qdot_decay >= 0.0 && cfg_.fail_qdot_decay < 1.0) {
+      qdot_prev_ *= cfg_.fail_qdot_decay;
+      qdot_seen_ *= cfg_.fail_qdot_decay;
+      qdot_prev2_ *= cfg_.fail_qdot_decay;
+    }
   }
   return out;
 }

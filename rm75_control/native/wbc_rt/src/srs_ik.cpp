@@ -77,9 +77,19 @@ Eigen::Matrix3d euler_xyz_to_R(double rx, double ry, double rz) {
 
 Vec6 rpy_xyz_from_R(const Eigen::Matrix3d& R) {
   Vec6 p = Vec6::Zero();
-  const double ry = std::atan2(-R(2, 0), std::hypot(R(2, 1), R(2, 2)));
-  const double rx = std::atan2(R(2, 1), R(2, 2));
-  const double rz = std::atan2(R(1, 0), R(0, 0));
+  const double cy = std::hypot(R(2, 1), R(2, 2));
+  const double ry = std::atan2(-R(2, 0), cy);
+  double rx = 0.0;
+  double rz = 0.0;
+  if (cy > 1.0e-9) {
+    rx = std::atan2(R(2, 1), R(2, 2));
+    rz = std::atan2(R(1, 0), R(0, 0));
+  } else {
+    // Gimbal lock (ry ≈ ±pi/2): R = Rz(rz) * Ry(±pi/2) * Rx(rx).
+    // Fix rx = 0 so column 1 is (-sin(rz), cos(rz), 0) for both ±pi/2.
+    rx = 0.0;
+    rz = std::atan2(-R(0, 1), R(1, 1));
+  }
   p[3] = rx;
   p[4] = ry;
   p[5] = rz;

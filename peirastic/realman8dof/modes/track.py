@@ -31,6 +31,7 @@ from peirastic.realman8dof.force.torque_tilt import (
     TorqueTilt,
     TorqueTiltConfig,
     apply_tilt_selection,
+    remap_force_along_world_normal,
     rotation_from_pose,
 )
 from scipy.spatial.transform import Rotation
@@ -152,6 +153,22 @@ class HybridTffOuter:
         if lifecycle is not None:
             lifecycle.reset(current_pose, applied_twist_base=applied_twist_base)
 
+    def note_executed_twist(self, executed_twist_tool: np.ndarray, dt_s: float) -> None:
+        """Feed executed inner-loop tool twist back to non-transactional tilt."""
+        if getattr(self, "command_lifecycle", None) is not None:
+            return
+        tilt = getattr(self.force_law, "tilt", None)
+        if tilt is None or not hasattr(tilt, "note_executed_omega"):
+            return
+        tw = np.asarray(executed_twist_tool, dtype=float).reshape(-1)
+        axis = int(getattr(getattr(tilt, "cfg", None), "axis", 4))
+        if tw.size <= axis or not np.isfinite(tw[axis]):
+            return
+        tilt.note_executed_omega(float(tw[axis]), float(dt_s))
+        self.last_omega_y = float(tilt.omega_y)
+        self.last_theta_tilt = float(tilt.theta_tilt)
+        self.last_tilt_capped = bool(tilt.tilt_capped)
+
     def sample(
         self, t_s, current_pose, f_ext, *, contact=None, f_ext_raw=None,
         dt_actual=None, sensor_age_s=None, feedback_age_s=None,
@@ -160,13 +177,14 @@ class HybridTffOuter:
         wrench_source_id=None, wrench_source_wall_time_ns=None,
         measured_twist_base=None, measured_twist_valid=False,
         measured_twist_fresh=False, measurement_time_s=None,
-        measured_twist_metadata=None,
+        measured_twist_metadata=None, measurement_fresh=None,
     ):
         kwargs = dict(contact=contact, f_ext_raw=f_ext_raw, dt_actual=dt_actual,
             sensor_age_s=sensor_age_s, feedback_age_s=feedback_age_s,
             feedback_fresh_tick=feedback_fresh_tick,
             feedback_velocity_valid=feedback_velocity_valid,
-            v_tcp_z_actual=v_tcp_z_actual, slack_norm=slack_norm)
+            v_tcp_z_actual=v_tcp_z_actual, slack_norm=slack_norm,
+            measurement_fresh=measurement_fresh)
         lifecycle = getattr(self, "command_lifecycle", None)
         if lifecycle is None:
             return self._sample(t_s, current_pose, f_ext, **kwargs)
@@ -192,6 +210,7 @@ class HybridTffOuter:
         feedback_velocity_valid: bool | None = None,
         v_tcp_z_actual: float | None = None,
         slack_norm: float | None = None,
+        measurement_fresh: bool | None = None,
     ) -> np.ndarray:
         gate = getattr(self, "contact_gate", None)
         if gate is not None and not gate.started and gate.start_force_n is not None:
@@ -259,6 +278,13 @@ class HybridTffOuter:
         self.last_pad_alpha = alpha
         lifecycle = getattr(self, "command_lifecycle", None)
         force_update = self.force_law.update if lifecycle is None else lifecycle.prepare_force
+        force_extra = (
+            {"measurement_fresh": bool(measurement_fresh)}
+            if lifecycle is None
+            and measurement_fresh is not None
+            and not hasattr(self.force_law, "context")
+            else {}
+        )
         fout = force_update(
             dt_s=dt_s,
             pose=current_pose,
@@ -275,6 +301,7 @@ class HybridTffOuter:
             slack_norm=slack_norm,
             euler_order=self._euler_order(),
             visual_velocity_target_rad_s=None if fuse else visual_omega,
+            **force_extra,
         )
         allocate = self._allocate_pad_scan_qp if lifecycle is None else lifecycle.allocate
         allocated = allocate(
@@ -299,6 +326,28 @@ class HybridTffOuter:
                 v_pos = v_pos * alpha
                 path = path * alpha
             v_star = compose_tff(v_pos, fout.v_force, self.selection)
+            tilt = getattr(self.force_law, "tilt", None)
+            if (
+                tilt is not None
+                and bool(getattr(tilt, "needs_normal_retract", False))
+                and float(self.selection[2]) < 0.5
+            ):
+                # LegacyForceWithTilt remaps v_force[:3] onto the latched world
+                # contact normal when tilt is frozen/capped/stalled. Preserve
+                # that oblique normal direction instead of zeroing its tool-X/Y
+                # components via the diagonal tool-Z TFF mask.
+                rot = rotation_from_pose(current_pose, euler_order=self._euler_order())
+                u_normal = remap_force_along_world_normal(
+                    np.zeros(6, dtype=float),
+                    rotation=rot,
+                    n_world=tilt.n_world,
+                    v_force_z=1.0,
+                )[:3]
+                u_norm = float(np.linalg.norm(u_normal))
+                if u_norm > 1e-9:
+                    u_hat = u_normal / u_norm
+                    v_pos_lin = v_pos[:3] - float(np.dot(v_pos[:3], u_hat)) * u_hat
+                    v_star[:3] = v_pos_lin + np.asarray(fout.v_force[:3], dtype=float)
             self.last_facts = failed_facts
             if guide is not None and lifecycle is None:
                 guide.commit(v_star, rotation_from_pose(current_pose, euler_order=self._euler_order()))

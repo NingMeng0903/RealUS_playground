@@ -55,8 +55,8 @@ inline RailShares allocate_rail_shares(double u_task_raw, double u_post_raw, dou
                                        int escape_dir, double u_lo, double u_hi) {
   RailShares s;
   s.u_escape_feasible = project_interval(u_escape_raw, u_lo, u_hi);
-  double t_lo = u_lo;
-  double t_hi = u_hi;
+  double t_lo = u_lo - s.u_escape_feasible;
+  double t_hi = u_hi - s.u_escape_feasible;
   if (escape_dir > 0) {
     t_lo = 0.0;
     t_hi = u_hi - s.u_escape_feasible;

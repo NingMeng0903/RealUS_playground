@@ -6697,6 +6697,7 @@ def run_joint_admittance_phases(
                     last_feedback_seq = int(getattr(snap, "seq", 0))
                     last_feedback_t = float(getattr(snap, "t_s", 0.0))
                     last_feedback_q = np.asarray(q_meas, dtype=float).copy()
+                    last_obs_seq: int | None = None
                     # ``feedback_age_s`` tracks the last sample from which a
                     # finite-difference TCP velocity was actually computed;
                     # sensor transport age is a separate diagnostic.
@@ -7000,9 +7001,16 @@ def run_joint_admittance_phases(
                                 )
                         f_ext = np.zeros(6)
                         f_ext_raw = None
+                        obs_measurement_fresh = True
                         if obs is not None:
                             pose_l7 = inner.kin.frame_pose(q_meas, "link_7")
-                            snap_t_obs = float(getattr(snap, "t_s", now - total_t0))
+                            snap_t_raw = getattr(snap, "t_s", None)
+                            snap_t_obs = (
+                                float(snap_t_raw)
+                                if snap_t_raw is not None
+                                else float(now - total_t0)
+                            )
+                            snap_obs_seq = int(getattr(snap, "seq", 0) or 0)
                             rail_locked_now = bool(
                                 getattr(inner, "rail_locked", False)
                             ) or (
@@ -7012,13 +7020,32 @@ def run_joint_admittance_phases(
                             observer_kwargs = {}
                             if active_source is not None:
                                 # Preserve the shared observer watermark on hot entry.
-                                observer_kwargs["measurement_fresh"] = bool(
+                                obs_measurement_fresh = bool(
                                     active_source.fresh and snap_t_obs != getattr(obs, "last_t_s", None)
                                 )
+                                observer_kwargs["measurement_fresh"] = obs_measurement_fresh
                                 observer_kwargs["source_id"] = active_source.source_id
                                 observer_kwargs["gap_context"] = active_source.gap_context
                                 if publication_owner.source_clock.timebase=="variable_step_bilinear_v1":
                                     observer_kwargs["source_dt_s"]=active_source.source_dt_s
+                            else:
+                                prev_obs_t = getattr(obs, "last_t_s", float("nan"))
+                                obs_n_samples = int(getattr(obs, "n_samples", 0) or 0)
+                                if (
+                                    obs_n_samples > 0
+                                    and snap_t_raw is not None
+                                    and np.isfinite(snap_t_obs)
+                                    and snap_t_obs > 0.0
+                                    and np.isfinite(prev_obs_t)
+                                    and snap_t_obs == float(prev_obs_t)
+                                    and (
+                                        snap_obs_seq == 0
+                                        or last_obs_seq is None
+                                        or snap_obs_seq == last_obs_seq
+                                    )
+                                ):
+                                    obs_measurement_fresh = False
+                                    observer_kwargs["measurement_fresh"] = False
                             _signed, f_ext = obs.update(
                                 snap_t_obs,
                                 pose_l7,
@@ -7030,6 +7057,8 @@ def run_joint_admittance_phases(
                                 wall_time_ns=getattr(snap, "wall_time_ns", 0),
                                 **observer_kwargs,
                             )
+                            if obs_measurement_fresh and snap_obs_seq > 0:
+                                last_obs_seq = snap_obs_seq
                             epoch_reset=getattr(obs,"source_filter_epoch_reset",None)
                             if publication_owner is not None and epoch_reset is not None:
                                 publication_owner.sink.emit("source_filter_epoch_reset",**epoch_reset)
@@ -7072,6 +7101,10 @@ def run_joint_admittance_phases(
                             sample_kwargs["feedback_age_s"] = feedback_age_s
                         if "feedback_fresh_tick" in sample_params:
                             sample_kwargs["feedback_fresh_tick"] = feedback_fresh_tick
+                        if "measurement_fresh" in sample_params:
+                            sample_kwargs["measurement_fresh"] = bool(
+                                obs_measurement_fresh
+                            )
                         if "feedback_velocity_valid" in sample_params:
                             sample_kwargs["feedback_velocity_valid"] = (
                                 feedback_velocity_valid
@@ -7126,7 +7159,11 @@ def run_joint_admittance_phases(
                             if obs is not None
                             else None
                         )
-                        if callable(leftover_fn) and (active_source is None or active_source.fresh):
+                        if (
+                            callable(leftover_fn)
+                            and obs_measurement_fresh
+                            and (active_source is None or active_source.fresh)
+                        ):
                             ctrl = getattr(phase.outer, "controller", None)
                             if ctrl is None:
                                 ctrl = getattr(
@@ -7808,6 +7845,37 @@ def run_joint_admittance_phases(
                             time.perf_counter() - _t_send0
                         ) * 1000.0
                         _record_execution_observation(inner, step, rail_bridge, q_meas)
+                        if publication_owner is None and command_transaction is None:
+                            note_exec = getattr(phase.outer, "note_executed_twist", None)
+                            if callable(note_exec):
+                                exec_base = getattr(step, "v_tcp_estimated", None)
+                                exec_arr = (
+                                    np.asarray(exec_base, dtype=float).reshape(-1)
+                                    if exec_base is not None
+                                    else np.empty(0, dtype=float)
+                                )
+                                if exec_arr.size < 6 or not np.all(np.isfinite(exec_arr[:6])):
+                                    try:
+                                        exec_arr = np.asarray(
+                                            inner.kin.jacobian(q_meas)
+                                            @ np.asarray(step.qdot, dtype=float),
+                                            dtype=float,
+                                        ).reshape(6)
+                                    except Exception:
+                                        exec_arr = np.empty(0, dtype=float)
+                                if exec_arr.size >= 6 and np.all(np.isfinite(exec_arr[:6])):
+                                    rot_exec = Rsc.from_euler(
+                                        inner.cfg.euler_order,
+                                        pose_pin[3:6],
+                                        degrees=False,
+                                    ).as_matrix()
+                                    exec_tool = np.concatenate(
+                                        [
+                                            rot_exec.T @ exec_arr[:3],
+                                            rot_exec.T @ exec_arr[3:6],
+                                        ]
+                                    )
+                                    note_exec(exec_tool, float(dt_wall_actual))
     
                         joint_err_deg = getattr(
                             phase.outer, "last_joint_err_deg", None
